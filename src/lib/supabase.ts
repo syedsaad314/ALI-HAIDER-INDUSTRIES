@@ -1,8 +1,8 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 const envSupabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-export const isSupabaseEnabled = 
-  process.env.NEXT_PUBLIC_ENABLE_SUPABASE === 'true' && 
+export const isSupabaseEnabled =
+  process.env.NEXT_PUBLIC_ENABLE_SUPABASE === 'true' &&
   Boolean(envSupabaseUrl);
 
 const supabaseUrl = envSupabaseUrl || 'https://localhost.placeholder';
@@ -15,40 +15,8 @@ const fastFetch: typeof fetch = (url, options = {}) => {
   });
 };
 
-// Safe null client if disabled to prevent runtime undefined errors
+// Public / client-safe anon Supabase client.
+// Server-side writes MUST use getServiceSupabase() from '@/lib/supabase-admin'.
 export const supabase: SupabaseClient | null = isSupabaseEnabled
   ? createClient(supabaseUrl, supabaseAnonKey, { global: { fetch: fastFetch } })
   : null;
-
-const serviceFetch: typeof fetch = (url, options = {}) => {
-  return fetch(url, {
-    ...options,
-    signal: options.signal || AbortSignal.timeout(8000),
-  });
-};
-
-let warnedMissingServiceKey = false;
-
-/**
- * Server-only client for writes. REQUIRES SUPABASE_SERVICE_ROLE_KEY: there is no
- * fallback to the anon key (that would silently send writes with public credentials).
- * Returns null when Supabase is disabled or the service key is missing.
- */
-export function getServiceSupabase() {
-  if (!isSupabaseEnabled) return null;
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!serviceKey) {
-    if (!warnedMissingServiceKey) {
-      warnedMissingServiceKey = true;
-      console.error('[supabase] SUPABASE_SERVICE_ROLE_KEY is not set; server-side writes are disabled.');
-    }
-    return null;
-  }
-  return createClient(supabaseUrl, serviceKey, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-    },
-    global: { fetch: serviceFetch },
-  });
-}

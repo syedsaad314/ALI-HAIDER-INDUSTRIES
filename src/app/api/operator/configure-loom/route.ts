@@ -6,7 +6,7 @@ import {
   checkOperatorRateLimit,
   readBoundedJsonBody,
 } from '@/lib/operatorAuth';
-import { getServiceSupabase } from '@/lib/supabase';
+import { getServiceSupabase } from '@/lib/supabase-admin';
 
 const ConfigureLoomSchema = z.object({
   machineId: z.string().trim().min(1).max(50),

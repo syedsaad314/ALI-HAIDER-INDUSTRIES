@@ -1,6 +1,6 @@
 import type { NextRequest } from 'next/server';
 import { createRateLimiter, safeEqual } from '@/lib/ingest';
-import { getServiceSupabase } from '@/lib/supabase';
+import { getServiceSupabase } from '@/lib/supabase-admin';
 
 const operatorLimiter = createRateLimiter({ limit: 30, windowMs: 60_000 });
 

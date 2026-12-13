@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { getServiceSupabase } from '@/lib/supabase';
+import { getServiceSupabase } from '@/lib/supabase-admin';
 import { assignStopReason } from '@/lib/localStore';
 import { isUuid } from '@/lib/contract/uuid';
 import {

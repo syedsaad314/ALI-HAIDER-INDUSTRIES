@@ -6,7 +6,7 @@
 // GET:  local LAN store snapshot (unchanged behaviour).
 // DELETE: clears local/test looms; requires the x-admin-key header to equal ADMIN_API_KEY.
 import type { NextRequest } from 'next/server';
-import { getServiceSupabase } from '@/lib/supabase';
+import { getServiceSupabase } from '@/lib/supabase-admin';
 import { clearAllLooms, clearTestLoom, getLocalStoreSnapshot } from '@/lib/localStore';
 import { createBatchHandler, createSupabaseIngestStore, safeEqual } from '@/lib/ingest';
 
