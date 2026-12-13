@@ -14,11 +14,11 @@ import {
   LEGACY_KEY_HEADER,
   isLegacyIngestEnabled,
   isValidLegacyKey,
-  processLegacyBody,
+  processLegacyBodyAsync,
 } from './legacy';
 
-/** Generous cap: 50 envelopes are ~30 KB; anything near this is not a logger. */
-export const MAX_BODY_BYTES = 256 * 1024;
+/** Enforce strict 128 KB cap to prevent Large Payload DoS (LPDos). */
+export const MAX_BODY_BYTES = 128 * 1024;
 
 export interface BatchHandlerDeps {
   /** null when the store is not configured (Supabase disabled / no service key) */
@@ -77,7 +77,7 @@ export function createBatchHandler(deps: BatchHandlerDeps) {
     const legacyKey = req.headers.get(LEGACY_KEY_HEADER);
     const ip = getClientIp(req);
 
-    // ---- Legacy path (opt-in via LEGACY_INGEST_KEY, no bearer token) ----------
+    // ---- Shared-Key Hardware / Edge Gateway Path (x-weavesync-key) ----------
     if (!authHeader && legacyKey !== null) {
       if (!isLegacyIngestEnabled() || !isValidLegacyKey(legacyKey)) {
         return json({ error: 'unauthorized' }, 401);
@@ -87,7 +87,7 @@ export function createBatchHandler(deps: BatchHandlerDeps) {
       }
       const parsed = await readJsonBody(req);
       if (!parsed.ok) return json({ error: parsed.status === 413 ? 'payload too large' : 'invalid JSON body' }, parsed.status);
-      const [status, body] = processLegacyBody(parsed.body);
+      const [status, body] = await processLegacyBodyAsync(parsed.body);
       return json(body, status);
     }
 

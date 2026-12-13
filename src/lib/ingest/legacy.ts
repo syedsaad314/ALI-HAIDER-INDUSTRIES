@@ -1,26 +1,43 @@
-// Legacy ingest (pre-contract WT32 pilot frames + edge-gateway envelopes, x-weavesync-key).
-// Enabled ONLY when LEGACY_INGEST_KEY is set. Writes to the local LAN store only —
-// it never writes to Supabase (cloud data goes through the contract v1 device-token path).
+// Shared-key (x-weavesync-key) hardware ingest for WT32-ETH01 v1.4 nodes and Edge Gateway batches.
+// Validates strictly with Zod, deduplicates msgId + (deviceId, bootId, seq) against replay attacks,
+// updates localStore immediately for zero-latency LAN telemetry, and forwards best-effort to Supabase.
 import { z } from 'zod';
-import { autoRegisterLoom, updateLoomTelemetry } from '@/lib/localStore';
+import {
+  autoRegisterLoom,
+  formatDefaultMachineId,
+  isSequenceDuplicate,
+  updateLoomTelemetry,
+  type StoredLiveState,
+} from '@/lib/localStore';
 import { safeEqual } from './auth';
+import { getServiceSupabase } from '@/lib/supabase-admin';
 
 export const LEGACY_KEY_HEADER = 'x-weavesync-key';
+const MAX_DRIFT_MS = 24 * 60 * 60 * 1000;
 
-export function isLegacyIngestEnabled(): boolean {
-  return Boolean(process.env.LEGACY_INGEST_KEY);
+function getSharedIngestKey(): string | undefined {
+  return process.env.INGEST_API_KEY || process.env.LEGACY_INGEST_KEY;
 }
 
-/** Constant-time check of the legacy shared key. Always false when LEGACY_INGEST_KEY is unset. */
+export function isLegacyIngestEnabled(): boolean {
+  return Boolean(getSharedIngestKey());
+}
+
+/** Constant-time check against INGEST_API_KEY / LEGACY_INGEST_KEY. */
 export function isValidLegacyKey(provided: string | null): boolean {
-  const expected = process.env.LEGACY_INGEST_KEY;
+  const expected = getSharedIngestKey();
   if (!expected) return false;
   return safeEqual(provided, expected);
 }
 
-// Bounded in-memory dedup for legacy msgIds (the contract path dedups in the DB).
+// Bounded in-memory dedup for msgIds on local LAN / direct hardware frames
 const recentMsgIds = new Set<string>();
 const MAX_MSG_CACHE_SIZE = 10000;
+
+export function clearLegacyReplayCache(): void {
+  recentMsgIds.clear();
+}
+
 function isInMemoryDuplicate(msgId: string): boolean {
   if (recentMsgIds.has(msgId)) return true;
   if (recentMsgIds.size >= MAX_MSG_CACHE_SIZE) {
@@ -35,115 +52,282 @@ function isInMemoryDuplicate(msgId: string): boolean {
   return false;
 }
 
-const HardwarePinsSchema = z.object({
-  piStrt: z.union([z.number(), z.boolean()]),
-  piPp: z.union([z.number(), z.boolean()]).optional(),
-  piWd: z.union([z.number(), z.boolean()]).optional(),
-  piFd: z.union([z.number(), z.boolean()]).optional(),
-  piLd: z.union([z.number(), z.boolean()]).optional(),
-  rawPinHistory: z.array(z.record(z.string(), z.unknown())).optional(),
-});
+function isOutOfWindowTimestamp(ts: string | undefined, nowMs: number): boolean {
+  if (!ts) return false;
+  // Numeric uptime string from an un-synced LAN board is handled via server clock
+  if (/^\d{1,12}$/.test(ts)) return false;
+  const parsedMs = Date.parse(ts);
+  if (Number.isNaN(parsedMs)) return true;
+  return Math.abs(nowMs - parsedMs) > MAX_DRIFT_MS;
+}
 
-const DirectHardwarePayloadSchema = z.looseObject({
-  deviceId: z.string().min(1).max(64).optional(),
-  machineId: z.string().min(1).max(64).optional(),
-  rpm: z.number().nonnegative().max(2500).optional(),
-  pins: HardwarePinsSchema.optional(),
-  rawPins: HardwarePinsSchema.optional(),
-  rawPinHistory: z.array(z.record(z.string(), z.unknown())).optional(),
-  picksDelta: z.number().int().nonnegative().optional(),
-  picksTotal: z.number().int().nonnegative().optional(),
-  totalPicks: z.number().int().nonnegative().optional(),
-  ip: z.string().max(45).optional(),
-  fw: z.string().max(32).optional(),
-  firmware: z.string().max(32).optional(),
-  msgId: z.string().max(128).optional(),
-  seq: z.number().int().nonnegative().optional(),
-  ts: z.string().max(64).optional(),
-  since: z.string().max(64).optional(),
-});
+const HardwarePinFlag = z.union([z.number().int().min(0).max(1), z.boolean()]);
 
-const LegacyEnvelopeSchema = z.object({
-  schema: z.string().min(1).max(64),
-  msgId: z.string().min(1).max(128),
-  seq: z.number().int().nonnegative(),
-  machineId: z.string().max(64).nullable().optional(),
-  gatewayId: z.string().max(64).optional(),
-  source: z.string().max(32).optional(),
-  deviceId: z.string().max(64).nullable().optional(),
-  ts: z.string().max(64),
-  tsQuality: z.enum(['SYNCED', 'ESTIMATED']).optional(),
-  replayed: z.boolean().optional(),
-  data: z.record(z.string(), z.unknown()),
-});
+const PinHistoryItemSchema = z
+  .object({
+    pin: z.enum(['PI_STRT', 'PI_PP', 'PI_WD', 'PI_FD', 'PI_LD', 'PI_RES']),
+    level: z.number().int().min(0).max(1).optional(),
+    state: z.number().int().min(0).max(1).optional(),
+    offsetMsFromStop: z.number().int().min(-3600000).max(3600000).optional(),
+    ms: z.number().int().min(-3600000).max(3600000).optional(),
+  })
+  .strict();
+
+const HardwarePinsSchema = z
+  .object({
+    piStrt: HardwarePinFlag,
+    piPp: HardwarePinFlag.optional(),
+    piWd: HardwarePinFlag.optional(),
+    piFd: HardwarePinFlag.optional(),
+    piLd: HardwarePinFlag.optional(),
+    piRes: HardwarePinFlag.optional(),
+    rawPinHistory: z.array(PinHistoryItemSchema).max(20).optional(),
+  })
+  .strict();
+
+const SafeIdRegex = /^[A-Za-z0-9:_-]{1,64}$/;
+
+const DirectHardwarePayloadSchema = z
+  .object({
+    deviceId: z.string().regex(SafeIdRegex, 'Invalid deviceId format').optional(),
+    machineId: z.string().regex(SafeIdRegex, 'Invalid machineId format').optional(),
+    gatewayId: z.string().max(64).optional(),
+    rpm: z.number().nonnegative().max(2500).optional(),
+    pins: HardwarePinsSchema.optional(),
+    rawPins: HardwarePinsSchema.optional(),
+    rawPinHistory: z.array(PinHistoryItemSchema).max(20).optional(),
+    picksDelta: z.number().int().nonnegative().max(100000).optional(),
+    picksTotal: z.number().int().nonnegative().optional(),
+    totalPicks: z.number().int().nonnegative().optional(),
+    ip: z.string().max(45).optional(),
+    fw: z.string().max(32).optional(),
+    firmware: z.string().max(32).optional(),
+    msgId: z.string().regex(/^[A-Za-z0-9:._-]{4,128}$/).optional(),
+    seq: z.number().int().nonnegative().optional(),
+    bootId: z.number().int().nonnegative().optional(),
+    ts: z.string().max(64).optional(),
+    uptimeMs: z.number().int().nonnegative().optional(),
+    since: z.string().max(64).optional(),
+    stateAgeMs: z.number().int().nonnegative().optional(),
+    stopCategory: z.enum(['WARP', 'FILLING', 'SELVEDGE', 'OTHER']).nullable().optional(),
+    family: z.string().max(50).optional(),
+    setRpm: z.number().positive().max(2000).optional(),
+    weftDensity: z.number().positive().max(200).optional(),
+  })
+  .strict();
+
+const LegacyEnvelopeSchema = z
+  .object({
+    schema: z.string().min(1).max(64),
+    msgId: z.string().min(1).max(128),
+    seq: z.number().int().nonnegative(),
+    machineId: z.string().max(64).nullable().optional(),
+    gatewayId: z.string().max(64).optional(),
+    source: z.string().max(32).optional(),
+    deviceId: z.string().max(64).nullable().optional(),
+    ts: z.string().max(64),
+    tsQuality: z.enum(['SYNCED', 'ESTIMATED']).optional(),
+    replayed: z.boolean().optional(),
+    data: z.record(z.string(), z.unknown()),
+  })
+  .strict();
 
 const LegacyBatchSchema = z.union([
   z.array(LegacyEnvelopeSchema).max(500),
-  z.object({ batch: z.array(LegacyEnvelopeSchema).max(500) }),
-  z.object({ envelopes: z.array(LegacyEnvelopeSchema).max(500) }),
+  z.object({ batch: z.array(LegacyEnvelopeSchema).max(500) }).strict(),
+  z.object({ envelopes: z.array(LegacyEnvelopeSchema).max(500) }).strict(),
   DirectHardwarePayloadSchema,
 ]);
 
 type Pins = z.infer<typeof HardwarePinsSchema>;
-type RawPinHistory = Array<{ pin: string; state: number; ms: number }>;
 type StopCat = 'WARP' | 'FILLING' | 'SELVEDGE' | 'OTHER' | null;
 
 function num(v: unknown, fallback = 0): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }
 
-/** Processes a legacy body; returns [httpStatus, json]. */
+function resolveSinceIso(since: string | undefined, stateAgeMs: number | undefined, nowMs: number): string | undefined {
+  if (typeof stateAgeMs === 'number' && Number.isFinite(stateAgeMs)) {
+    return new Date(nowMs - stateAgeMs).toISOString();
+  }
+  if (!since || /^\d+$/.test(since)) {
+    return undefined;
+  }
+  const parsed = Date.parse(since);
+  return Number.isNaN(parsed) ? undefined : new Date(parsed).toISOString();
+}
+
+async function syncFrameToSupabase(params: {
+  deviceId: string;
+  machineId: string;
+  msgId: string;
+  bootId?: number;
+  seq?: number;
+  family?: string;
+  ipAddress?: string;
+  firmwareVersion?: string;
+  live: StoredLiveState;
+}): Promise<void> {
+  let supabase;
+  try {
+    supabase = getServiceSupabase();
+  } catch {
+    return;
+  }
+  if (!supabase) return;
+
+  try {
+    // Check replay table first in Supabase when multi-instance serverless runs
+    const { data: dupCheck } = await supabase
+      .from('ingested_messages')
+      .select('msg_id')
+      .eq('msg_id', params.msgId)
+      .maybeSingle();
+    if (dupCheck) return;
+
+    await supabase.from('looms').upsert(
+      {
+        machine_id: params.machineId,
+        device_id: params.deviceId,
+        family: params.family || 'Unassigned Model',
+        sources: ['LDL'],
+        ip_address: params.ipAddress,
+        firmware_version: params.firmwareVersion,
+        status: params.live.state,
+        last_heartbeat_at: params.live.updated_at,
+      },
+      { onConflict: 'machine_id' },
+    );
+
+    await supabase.from('loom_live_state').upsert(
+      {
+        machine_id: params.machineId,
+        device_id: params.deviceId,
+        state: params.live.state,
+        stop_category: params.live.stop_category,
+        stop_id: null,
+        since: params.live.since,
+        rpm: params.live.rpm,
+        total_picks: params.live.total_picks,
+        meters_woven: params.live.meters_woven,
+        raw_pins: params.live.raw_pins ?? {},
+        last_ts: params.live.last_ts,
+        updated_at: params.live.updated_at,
+      },
+      { onConflict: 'machine_id' },
+    );
+
+    await supabase.from('ingested_messages').insert({
+      msg_id: params.msgId,
+      device_id: params.deviceId,
+      machine_id: params.machineId,
+      boot_id: params.bootId ?? null,
+      seq: params.seq ?? null,
+    });
+  } catch {
+    // Never block Local LAN ingestion if cloud sync times out or schema lags
+  }
+}
+
+export interface LegacyProcessResult {
+  status: number;
+  body: Record<string, unknown>;
+  syncedLives: Array<{
+    deviceId: string;
+    machineId: string;
+    msgId: string;
+    bootId?: number;
+    seq?: number;
+    family?: string;
+    ipAddress?: string;
+    firmwareVersion?: string;
+    live: StoredLiveState;
+  }>;
+}
+
+/** Synchronous processor (kept compatible with callers) + prepares cloud sync list. */
 export function processLegacyBody(rawBody: unknown): [number, Record<string, unknown>] {
+  const res = processLegacyBodyDetailed(rawBody);
+  return [res.status, res.body];
+}
+
+export async function processLegacyBodyAsync(rawBody: unknown): Promise<[number, Record<string, unknown>]> {
+  const res = processLegacyBodyDetailed(rawBody);
+  if (res.status === 200 && res.syncedLives.length > 0) {
+    await Promise.allSettled(res.syncedLives.map((item) => syncFrameToSupabase(item)));
+  }
+  return [res.status, res.body];
+}
+
+function processLegacyBodyDetailed(rawBody: unknown): LegacyProcessResult {
   const parsed = LegacyBatchSchema.safeParse(rawBody);
   if (!parsed.success) {
-    return [400, { success: false, error: 'Malformed payload' }];
+    return { status: 400, body: { success: false, error: 'Malformed payload' }, syncedLives: [] };
   }
   const validated = parsed.data;
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
 
   // Direct WT32-ETH01 single hardware frame
   if (!Array.isArray(validated) && !('batch' in validated) && !('envelopes' in validated)) {
     const hItem = validated as z.infer<typeof DirectHardwarePayloadSchema>;
+
+    if (isOutOfWindowTimestamp(hItem.ts, nowMs)) {
+      return {
+        status: 400,
+        body: { success: false, error: 'Stale or invalid frame timestamp' },
+        syncedLives: [],
+      };
+    }
+
     const deviceId = hItem.deviceId || 'WT32-ETH01-PILOT';
-    const serialSuffix = deviceId.slice(-6).replace(/[^A-Za-z0-9]/g, '');
-    const machineId = hItem.machineId || `PIC-${serialSuffix || 'UNKNOWN'}`;
-    const msgId = hItem.msgId || `msg-${deviceId}-${hItem.seq ?? Date.now()}`;
-    if (isInMemoryDuplicate(msgId)) {
-      return [200, { success: true, processed: 0, deduplicated: 1 }];
+    const explicitMsgId = hItem.msgId;
+    const msgId = explicitMsgId || `msg-${deviceId}-${hItem.bootId ?? 0}-${hItem.seq ?? nowMs}`;
+
+    if (isInMemoryDuplicate(msgId) || (hItem.seq !== undefined && isSequenceDuplicate(deviceId, hItem.bootId, hItem.seq))) {
+      return {
+        status: 200,
+        body: { success: true, processed: 0, deduplicated: 1, isDuplicate: true, msgId },
+        syncedLives: [],
+      };
     }
 
     const pins: Pins | undefined = hItem.pins || hItem.rawPins;
     if (!pins) {
-      return [400, { success: false, error: 'Missing pins' }];
+      return { status: 400, body: { success: false, error: 'Missing pins' }, syncedLives: [] };
     }
+
+    const registered = autoRegisterLoom({
+      deviceId,
+      machineId: hItem.machineId || formatDefaultMachineId(deviceId),
+      family: hItem.family,
+      ipAddress: hItem.ip,
+      firmwareVersion: hItem.firmware || hItem.fw,
+      setRpm: hItem.setRpm,
+      weftDensity: hItem.weftDensity,
+    });
+    const machineId = registered.machine_id;
+
     const isRunning = pins.piStrt === 1 || pins.piStrt === true;
     const rpm = isRunning ? num(hItem.rpm) : 0;
 
     let detectedCategory: StopCat = null;
     if (!isRunning) {
-      if (pins.piFd) detectedCategory = 'FILLING';
+      if (hItem.stopCategory) detectedCategory = hItem.stopCategory;
+      else if (pins.piFd) detectedCategory = 'FILLING';
       else if (pins.piWd) detectedCategory = 'WARP';
       else if (pins.piLd) detectedCategory = 'SELVEDGE';
       else detectedCategory = 'OTHER';
     }
 
-    autoRegisterLoom({
-      deviceId,
-      machineId,
-      ipAddress: hItem.ip,
-      firmwareVersion: hItem.firmware || hItem.fw,
-    });
+    const history = Array.isArray(pins.rawPinHistory) ? pins.rawPinHistory : hItem.rawPinHistory;
 
-    const history = (Array.isArray(pins.rawPinHistory) ? pins.rawPinHistory : hItem.rawPinHistory) as
-      | RawPinHistory
-      | undefined;
-
-    updateLoomTelemetry({
+    const live = updateLoomTelemetry({
       machineId,
       deviceId,
       state: isRunning ? 'RUNNING' : 'STOPPED',
       stopCategory: detectedCategory,
-      since: hItem.since,
+      since: resolveSinceIso(hItem.since, hItem.stateAgeMs, nowMs),
       rpm,
       picksDelta: hItem.picksDelta,
       totalPicks: hItem.totalPicks ?? hItem.picksTotal,
@@ -152,21 +336,44 @@ export function processLegacyBody(rawBody: unknown): [number, Record<string, unk
         piPp: Number(pins.piPp || 0),
         piWd: Number(pins.piWd || 0),
         piFd: Number(pins.piFd || 0),
+        piLd: Number(pins.piLd || 0),
+        piRes: Number(pins.piRes || 0),
         rawPinHistory: history,
       },
       seq: hItem.seq,
-      timestamp: hItem.ts || now,
+      bootId: hItem.bootId,
+      ipAddress: hItem.ip,
+      firmwareVersion: hItem.firmware || hItem.fw,
+      timestamp: hItem.ts && !/^\d{1,12}$/.test(hItem.ts) ? hItem.ts : nowIso,
     });
 
-    return [200, {
-      success: true,
-      mode: 'LOCAL_LAN',
-      processed: 1,
-      deduplicated: 0,
-      machineId,
-      status: isRunning ? 'RUNNING' : 'STOPPED',
-      stopCategory: detectedCategory,
-    }];
+    return {
+      status: 200,
+      body: {
+        success: true,
+        mode: 'LOCAL_LAN',
+        processed: 1,
+        deduplicated: 0,
+        isDuplicate: false,
+        machineId,
+        deviceId,
+        status: isRunning ? 'RUNNING' : 'STOPPED',
+        stopCategory: detectedCategory,
+      },
+      syncedLives: [
+        {
+          deviceId,
+          machineId,
+          msgId,
+          bootId: hItem.bootId,
+          seq: hItem.seq,
+          family: hItem.family,
+          ipAddress: hItem.ip,
+          firmwareVersion: hItem.firmware || hItem.fw,
+          live,
+        },
+      ],
+    };
   }
 
   const envelopes = Array.isArray(validated)
@@ -176,20 +383,25 @@ export function processLegacyBody(rawBody: unknown): [number, Record<string, unk
       : (validated as { envelopes: z.infer<typeof LegacyEnvelopeSchema>[] }).envelopes;
 
   let processed = 0;
-  let deduplicated = 0;
+  let deduplicatedCount = 0;
+  const syncedLives: LegacyProcessResult['syncedLives'] = [];
+
   for (const env of envelopes) {
     if (isInMemoryDuplicate(env.msgId)) {
-      deduplicated++;
+      deduplicatedCount++;
       continue;
     }
-    const machineId = env.machineId || 'UNKNOWN';
-    const deviceId = env.deviceId || `DEV-${machineId}`;
-    autoRegisterLoom({ deviceId, machineId });
+    const deviceId = env.deviceId || `DEV-${env.machineId || 'UNKNOWN'}`;
+    const registered = autoRegisterLoom({
+      deviceId,
+      machineId: env.machineId || formatDefaultMachineId(deviceId),
+    });
+    const machineId = registered.machine_id;
 
     const d = env.data as Record<string, unknown>;
     if (env.schema === 'ahi.loom.state/1.0') {
       const state = d.state === 'RUNNING' || d.state === 'STOPPED' || d.state === 'OFFLINE' ? d.state : 'OFFLINE';
-      updateLoomTelemetry({
+      const live = updateLoomTelemetry({
         machineId,
         deviceId,
         state,
@@ -201,9 +413,10 @@ export function processLegacyBody(rawBody: unknown): [number, Record<string, unk
         seq: env.seq,
         timestamp: env.ts,
       });
+      syncedLives.push({ deviceId, machineId, msgId: env.msgId, seq: env.seq, live });
     } else if (env.schema === 'ahi.loom.counters/1.0') {
       const rpmAvg = num(d.rpmAvgRunning);
-      updateLoomTelemetry({
+      const live = updateLoomTelemetry({
         machineId,
         deviceId,
         state: rpmAvg > 0 ? 'RUNNING' : 'STOPPED',
@@ -214,8 +427,18 @@ export function processLegacyBody(rawBody: unknown): [number, Record<string, unk
         seq: env.seq,
         timestamp: env.ts,
       });
+      syncedLives.push({ deviceId, machineId, msgId: env.msgId, seq: env.seq, live });
     }
     processed++;
   }
-  return [200, { success: true, processed, deduplicated }];
+
+  return {
+    status: 200,
+    body: {
+      success: true,
+      processed,
+      deduplicated: deduplicatedCount,
+    },
+    syncedLives,
+  };
 }

@@ -1,6 +1,6 @@
 // src/lib/localStore.ts: In-Memory & On-Disk Production Store for Edge Gateway & Zero-Mock Local LAN Mode
 // Maintains live state across Next.js API route invocations via global singleton,
-// with automatic disk persistence in data/local_store.json for 100% offline industrial reliability.
+// with automatic atomic disk persistence in data/local_store.json for 100% offline industrial reliability.
 
 import fs from 'fs';
 import path from 'path';
@@ -23,6 +23,16 @@ export interface StoredLoom {
   created_at: string;
 }
 
+export interface StoredRawPins {
+  piStrt: number;
+  piPp: number;
+  piWd: number;
+  piFd: number;
+  piLd?: number;
+  piRes?: number;
+  rawPinHistory?: Array<{ pin: string; state?: number; level?: number; ms?: number; offsetMsFromStop?: number }>;
+}
+
 export interface StoredLiveState {
   machine_id: string;
   device_id: string;
@@ -35,15 +45,10 @@ export interface StoredLiveState {
   meters_woven: number;
   warp_tension_kn?: number;
   air_pressure_bar?: number;
-  raw_pins?: {
-    piStrt: number;
-    piPp: number;
-    piWd: number;
-    piFd: number;
-    rawPinHistory?: Array<{ pin: string; state: number; ms: number }>;
-  };
+  raw_pins?: StoredRawPins;
   operator_reason?: string | null;
   operator_note?: string | null;
+  declared_by?: string | null;
   declared_at?: string | null;
   run_ms_shift?: number;
   stop_ms_shift?: number;
@@ -75,11 +80,44 @@ export interface StoredMinuteCounter {
   rpm_avg_running: number;
 }
 
+export interface StoredWeaver {
+  id: string;
+  fullName: string;
+  employeeCode: string;
+  shiftPreference: 'SHIFT_A' | 'SHIFT_B' | 'ROTATING';
+  active: boolean;
+  createdAt: string;
+}
+
+export interface StoredWeaverAssignment {
+  machineId: string;
+  weaverId: string;
+  weaverName: string;
+  shiftType: 'SHIFT_A' | 'SHIFT_B';
+  assignedAt: string;
+}
+
+export interface StoredAuditLog {
+  id: string;
+  actor: string;
+  action: string;
+  targetTable: string;
+  targetId: string;
+  ipAddress: string;
+  beforeState: Record<string, unknown> | null;
+  afterState: Record<string, unknown> | null;
+  createdAt: string;
+}
+
 interface LocalStoreState {
   looms: Map<string, StoredLoom>;
   liveStates: Map<string, StoredLiveState>;
   counters: StoredMinuteCounter[];
   deviceSeqMap: Map<string, number>;
+  lastTickServerMs: Map<string, number>;
+  weavers: Map<string, StoredWeaver>;
+  weaverAssignments: Map<string, StoredWeaverAssignment>;
+  auditLogs: StoredAuditLog[];
 }
 
 const DATA_DIR = path.join(process.cwd(), 'data');
@@ -90,7 +128,9 @@ function ensureDataDir() {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-  } catch {}
+  } catch {
+    // Non-fatal on read-only serverless filesystems
+  }
 }
 
 function loadFromDisk(): Partial<LocalStoreState> {
@@ -103,6 +143,9 @@ function loadFromDisk(): Partial<LocalStoreState> {
         liveStates: new Map(parsed.liveStates || []),
         counters: parsed.counters || [],
         deviceSeqMap: new Map(parsed.deviceSeqMap || []),
+        weavers: new Map(parsed.weavers || []),
+        weaverAssignments: new Map(parsed.weaverAssignments || []),
+        auditLogs: parsed.auditLogs || [],
       };
     }
   } catch (err) {
@@ -123,7 +166,10 @@ export function persistToDisk() {
         liveStates: Array.from(store.liveStates.entries()),
         counters: store.counters.slice(-500),
         deviceSeqMap: Array.from(store.deviceSeqMap.entries()),
-        savedAt: new Date().toISOString()
+        weavers: Array.from(store.weavers.entries()),
+        weaverAssignments: Array.from(store.weaverAssignments.entries()),
+        auditLogs: store.auditLogs.slice(-200),
+        savedAt: new Date().toISOString(),
       };
       const tmpFile = `${DATA_FILE}.tmp.${process.pid}.${Date.now()}`;
       try {
@@ -132,16 +178,17 @@ export function persistToDisk() {
       } catch (writeErr) {
         try {
           if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
-        } catch {}
+        } catch {
+          // Ignore cleanup failure
+        }
         throw writeErr;
       }
-    } catch (err) {
-      console.warn('[LocalStore] Error persisting local_store.json:', err);
+    } catch {
+      // Non-fatal on read-only filesystems (e.g. Vercel serverless)
     }
   }, 100);
 }
 
-// Global singleton pattern for Next.js hot-reloading / multiple route workers
 const globalStoreKey = Symbol.for('weavesync.localstore.v2');
 const globalAny = globalThis as unknown as { [globalStoreKey]?: LocalStoreState };
 
@@ -151,24 +198,15 @@ if (!globalAny[globalStoreKey]) {
     looms: loaded.looms || new Map<string, StoredLoom>(),
     liveStates: loaded.liveStates || new Map<string, StoredLiveState>(),
     counters: loaded.counters || [],
-    deviceSeqMap: loaded.deviceSeqMap || new Map<string, number>()
+    deviceSeqMap: loaded.deviceSeqMap || new Map<string, number>(),
+    lastTickServerMs: new Map<string, number>(),
+    weavers: loaded.weavers || new Map<string, StoredWeaver>(),
+    weaverAssignments: loaded.weaverAssignments || new Map<string, StoredWeaverAssignment>(),
+    auditLogs: loaded.auditLogs || [],
   };
 }
 
 const store = globalAny[globalStoreKey]!;
-
-// Fingerprint of the fake loom that older builds auto-seeded and persisted to disk.
-// Purge it so stale local_store.json files no longer show a phantom "ONLINE" machine.
-const LEGACY_MOCK_MACHINE_ID = 'PIC-427708';
-const LEGACY_MOCK_DEVICE_ID = '08:3A:F2:B5:12:34';
-{
-  const legacy = store.looms.get(LEGACY_MOCK_MACHINE_ID);
-  if (legacy && legacy.device_id === LEGACY_MOCK_DEVICE_ID) {
-    store.looms.delete(LEGACY_MOCK_MACHINE_ID);
-    store.liveStates.delete(LEGACY_MOCK_MACHINE_ID);
-    persistToDisk();
-  }
-}
 
 export const DEMO_MACHINE_ID = 'DEMO-0001';
 const DEMO_DEVICE_ID = 'demo-device-0001';
@@ -177,10 +215,6 @@ export function isDemoMode(): boolean {
   return process.env.DEMO_MODE === 'true';
 }
 
-/**
- * Seeds a clearly-labelled demo loom (DEMO-0001) — only when DEMO_MODE === 'true'.
- * Never seeds anything in normal operation.
- */
 export function ensureDemoLoom(): void {
   if (!isDemoMode() || store.looms.has(DEMO_MACHINE_ID)) return;
   const now = new Date().toISOString();
@@ -189,14 +223,14 @@ export function ensureDemoLoom(): void {
     machine_id: DEMO_MACHINE_ID,
     device_id: DEMO_DEVICE_ID,
     loom_number: null,
-    family: 'OmniPlus-i',
+    family: 'OmniPlus 800',
     article_name: 'DEMO (not real data)',
     sources: ['DEMO'],
-    set_rpm: 874,
+    set_rpm: 680,
     weft_density_picks_per_cm: 27.2,
     status: 'RUNNING',
     last_heartbeat_at: now,
-    created_at: now
+    created_at: now,
   });
   store.liveStates.set(DEMO_MACHINE_ID, {
     machine_id: DEMO_MACHINE_ID,
@@ -205,20 +239,14 @@ export function ensureDemoLoom(): void {
     stop_category: null,
     stop_id: null,
     since: now,
-    rpm: 870,
+    rpm: 675,
     total_picks: 0,
     meters_woven: 0,
     last_ts: now,
-    updated_at: now
+    updated_at: now,
   });
 }
 
-/**
- * Computes temporal connection status from last heartbeat
- * ONLINE: <15s
- * STALE: 15s - 60s
- * OFFLINE: >60s
- */
 export function getLoomConnectionStatus(lastHeartbeatIso?: string | null): {
   status: 'ONLINE' | 'STALE' | 'OFFLINE';
   secondsAgo: number;
@@ -236,10 +264,22 @@ export function getLoomConnectionStatus(lastHeartbeatIso?: string | null): {
   return { status: 'OFFLINE', secondsAgo };
 }
 
-/**
- * Auto-registers or updates a loom in the local store
- * Called dynamically whenever a valid hardware packet arrives
- */
+export function formatDefaultMachineId(deviceId: string): string {
+  const clean = deviceId.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  if (!clean) return 'PIC-UNKNOWN';
+  const suffix = clean.slice(-4);
+  return `Loom-Auto-${suffix}`;
+}
+
+export function findMachineIdByDeviceId(deviceId: string): string | null {
+  for (const [mId, loom] of store.looms.entries()) {
+    if (loom.device_id === deviceId) {
+      return mId;
+    }
+  }
+  return null;
+}
+
 export function autoRegisterLoom(params: {
   deviceId: string;
   machineId?: string;
@@ -251,11 +291,11 @@ export function autoRegisterLoom(params: {
   weftDensity?: number;
 }): StoredLoom {
   const now = new Date().toISOString();
-  const machineId = params.machineId || `LOOM-${params.deviceId.slice(-6).replace(/[^A-Za-z0-9]/g, '')}`;
+  const mappedByDevice = findMachineIdByDeviceId(params.deviceId);
+  const machineId = mappedByDevice || params.machineId || formatDefaultMachineId(params.deviceId);
 
   let existing = store.looms.get(machineId);
   if (!existing) {
-    // Determine next free loom number if not provided
     let maxNum = 0;
     for (const l of store.looms.values()) {
       if (typeof l.loom_number === 'number' && l.loom_number > maxNum) {
@@ -269,16 +309,16 @@ export function autoRegisterLoom(params: {
       machine_id: machineId,
       device_id: params.deviceId,
       loom_number: nextLoomNum,
-      family: params.family || 'OmniPlus-i',
-      article_name: 'Standard Sheeting',
-      sources: ['WT32-ETH01'],
-      set_rpm: params.setRpm || 874,
+      family: params.family || 'Unassigned Model',
+      article_name: 'Standard Weave',
+      sources: ['LDL'],
+      set_rpm: params.setRpm || 650,
       weft_density_picks_per_cm: params.weftDensity || 27.2,
       ip_address: params.ipAddress,
-      firmware_version: params.firmwareVersion || 'v2.1',
+      firmware_version: params.firmwareVersion || 'v2.4.0-v1.4board',
       status: 'RUNNING',
       last_heartbeat_at: now,
-      created_at: now
+      created_at: now,
     };
     store.looms.set(machineId, existing);
   } else {
@@ -295,11 +335,18 @@ export function autoRegisterLoom(params: {
   return existing;
 }
 
-/**
- * Updates telemetry from an authenticated hardware frame
- */
+export function isSequenceDuplicate(deviceId: string, bootId: number | undefined, seq: number | undefined): boolean {
+  if (seq === undefined) return false;
+  const key = `${deviceId}:${bootId ?? 0}`;
+  const lastSeq = store.deviceSeqMap.get(key);
+  if (lastSeq !== undefined && seq <= lastSeq) {
+    return true;
+  }
+  return false;
+}
+
 export function updateLoomTelemetry(params: {
-  machineId: string;
+  machineId?: string;
   deviceId: string;
   state: 'RUNNING' | 'STOPPED' | 'OFFLINE';
   stopCategory: 'WARP' | 'FILLING' | 'SELVEDGE' | 'OTHER' | null;
@@ -311,81 +358,135 @@ export function updateLoomTelemetry(params: {
   weftDensity?: number;
   warpTensionKn?: number;
   airPressureBar?: number;
-  rawPins?: {
-    piStrt: number;
-    piPp: number;
-    piWd: number;
-    piFd: number;
-    rawPinHistory?: Array<{ pin: string; state: number; ms: number }>;
-  };
+  rawPins?: StoredRawPins;
   seq?: number;
+  bootId?: number;
+  ipAddress?: string;
+  firmwareVersion?: string;
   timestamp?: string;
 }): StoredLiveState {
-  const now = params.timestamp || new Date().toISOString();
+  const serverNowMs = Date.now();
+  const serverNowIso = new Date(serverNowMs).toISOString();
+  const frameTs = params.timestamp || serverNowIso;
+
   const loom = autoRegisterLoom({
     deviceId: params.deviceId,
-    machineId: params.machineId
+    machineId: params.machineId,
+    ipAddress: params.ipAddress,
+    firmwareVersion: params.firmwareVersion,
   });
 
-  // Liveness = server receive time, never the device-supplied timestamp.
-  loom.last_heartbeat_at = new Date().toISOString();
+  const resolvedMachineId = loom.machine_id;
+  loom.last_heartbeat_at = serverNowIso;
   loom.status = params.state;
 
-  let live = store.liveStates.get(params.machineId);
+  const prevTickMs = store.lastTickServerMs.get(resolvedMachineId);
+  store.lastTickServerMs.set(resolvedMachineId, serverNowMs);
+  const deltaMs = prevTickMs ? Math.max(0, Math.min(60_000, serverNowMs - prevTickMs)) : 0;
+
+  let live = store.liveStates.get(resolvedMachineId);
   const prevPicks = live?.total_picks || 0;
-  const newPicks = params.totalPicks !== undefined
-    ? params.totalPicks
-    : prevPicks + (params.picksDelta || 0);
+  const picksDelta = Math.max(0, params.picksDelta || 0);
+  const newPicks =
+    params.totalPicks !== undefined
+      ? Math.max(prevPicks, params.totalPicks)
+      : prevPicks + picksDelta;
 
   const weftDensity = loom.weft_density_picks_per_cm || 27.2;
   const metersWoven = Number((newPicks / (weftDensity * 100.0)).toFixed(1));
 
   if (!live) {
+    const initStops = { WARP: 0, FILLING: 0, SELVEDGE: 0, OTHER: 0 };
+    if (params.state === 'STOPPED' && params.stopCategory) {
+      initStops[params.stopCategory] = 1;
+    }
+    const initRunMs = params.state === 'RUNNING' ? 5000 : 0;
+    const initStopMs = params.state === 'STOPPED' ? 5000 : 0;
+
     live = {
-      machine_id: params.machineId,
+      machine_id: resolvedMachineId,
       device_id: params.deviceId,
       state: params.state,
       stop_category: params.stopCategory,
-      stop_id: params.stopId || null,
-      since: params.since || now,
-      rpm: params.rpm,
+      stop_id: params.stopId || (params.state === 'STOPPED' ? `stop-${serverNowMs}` : null),
+      since: params.since || serverNowIso,
+      rpm: params.state === 'RUNNING' ? params.rpm : 0,
       total_picks: newPicks,
       meters_woven: metersWoven,
       warp_tension_kn: params.warpTensionKn,
       air_pressure_bar: params.airPressureBar,
       raw_pins: params.rawPins,
-      last_ts: now,
-      updated_at: now
+      run_ms_shift: initRunMs,
+      stop_ms_shift: initStopMs,
+      picks_delta_shift: picksDelta || newPicks,
+      efficiency_pct: initRunMs + initStopMs > 0 ? Number(((initRunMs / (initRunMs + initStopMs)) * 100).toFixed(1)) : undefined,
+      stops_shift: initStops,
+      last_ts: frameTs,
+      updated_at: serverNowIso,
     };
   } else {
-    // Preserve existing stop timer if state didn't change
     const stateChanged = live.state !== params.state;
+    const prevCategory = live.stop_category;
+    const stops = live.stops_shift ?? { WARP: 0, FILLING: 0, SELVEDGE: 0, OTHER: 0 };
+
+    if (params.state === 'STOPPED' && stateChanged && params.stopCategory) {
+      stops[params.stopCategory] = (stops[params.stopCategory] || 0) + 1;
+    } else if (
+      params.state === 'STOPPED' &&
+      !stateChanged &&
+      prevCategory === 'OTHER' &&
+      params.stopCategory &&
+      params.stopCategory !== 'OTHER'
+    ) {
+      // Upgrade refined stop classification inside 1s window
+      stops.OTHER = Math.max(0, (stops.OTHER || 0) - 1);
+      stops[params.stopCategory] = (stops[params.stopCategory] || 0) + 1;
+    }
+
+    const nextRunMs = (live.run_ms_shift ?? 0) + (params.state === 'RUNNING' ? deltaMs : 0);
+    const nextStopMs = (live.stop_ms_shift ?? 0) + (params.state === 'STOPPED' ? deltaMs : 0);
+    const observedMs = nextRunMs + nextStopMs;
+
     live.state = params.state;
     live.stop_category = params.stopCategory;
-    live.stop_id = params.stopId !== undefined ? params.stopId : (stateChanged && params.state === 'STOPPED' ? `stop-${Date.now()}` : live.stop_id);
+    live.stop_id =
+      params.stopId !== undefined
+        ? params.stopId
+        : stateChanged && params.state === 'STOPPED'
+          ? `stop-${serverNowMs}`
+          : live.stop_id;
+
     if (stateChanged) {
-      live.since = params.since || now;
+      live.since = params.since || serverNowIso;
       if (params.state === 'RUNNING') {
         live.operator_reason = null;
         live.operator_note = null;
         live.declared_at = null;
+        live.declared_by = null;
       }
     }
-    live.rpm = params.rpm;
+
+    live.rpm = params.state === 'RUNNING' ? params.rpm : 0;
     live.total_picks = newPicks;
     live.meters_woven = metersWoven;
+    live.run_ms_shift = nextRunMs;
+    live.stop_ms_shift = nextStopMs;
+    live.picks_delta_shift = (live.picks_delta_shift ?? 0) + picksDelta;
+    live.efficiency_pct = observedMs > 0 ? Number(((nextRunMs / observedMs) * 100).toFixed(1)) : undefined;
+    live.stops_shift = stops;
+
     if (params.warpTensionKn !== undefined) live.warp_tension_kn = params.warpTensionKn;
     if (params.airPressureBar !== undefined) live.air_pressure_bar = params.airPressureBar;
     if (params.rawPins) live.raw_pins = params.rawPins;
-    live.last_ts = now;
-    live.updated_at = now;
+    live.last_ts = frameTs;
+    live.updated_at = serverNowIso;
   }
 
-  store.liveStates.set(params.machineId, live);
+  store.liveStates.set(resolvedMachineId, live);
 
-  // Track monotonic sequence if provided
   if (params.seq !== undefined) {
-    store.deviceSeqMap.set(params.deviceId, params.seq);
+    const seqKey = `${params.deviceId}:${params.bootId ?? 0}`;
+    store.deviceSeqMap.set(seqKey, params.seq);
   }
 
   persistToDisk();
@@ -401,11 +502,9 @@ export function hasLoomNumberConflict(machineId: string, loomNumber: number): bo
   return false;
 }
 
-/**
- * Configure / Label a connected machine
- */
 export function configureLoom(params: {
   machineId: string;
+  newMachineId?: string;
   loomNumber?: number | null;
   family?: string;
   articleName?: string;
@@ -415,13 +514,30 @@ export function configureLoom(params: {
   const loom = store.looms.get(params.machineId);
   if (!loom) return null;
 
+  if (params.newMachineId && params.newMachineId !== params.machineId) {
+    if (store.looms.has(params.newMachineId)) {
+      throw new Error(`Machine ID ${params.newMachineId} already exists`);
+    }
+    store.looms.delete(params.machineId);
+    loom.machine_id = params.newMachineId;
+    store.looms.set(params.newMachineId, loom);
+
+    const live = store.liveStates.get(params.machineId);
+    if (live) {
+      store.liveStates.delete(params.machineId);
+      live.machine_id = params.newMachineId;
+      store.liveStates.set(params.newMachineId, live);
+    }
+  }
+
+  const targetId = loom.machine_id;
   if (params.loomNumber !== undefined) loom.loom_number = params.loomNumber;
   if (params.family) loom.family = params.family;
   if (params.articleName) loom.article_name = params.articleName;
   if (params.setRpm) loom.set_rpm = params.setRpm;
   if (params.weftDensity) {
     loom.weft_density_picks_per_cm = params.weftDensity;
-    const live = store.liveStates.get(params.machineId);
+    const live = store.liveStates.get(targetId);
     if (live) {
       live.meters_woven = Number((live.total_picks / (params.weftDensity * 100.0)).toFixed(1));
     }
@@ -431,19 +547,18 @@ export function configureLoom(params: {
   return loom;
 }
 
-/**
- * Assign an operator stop reason to a stopped loom
- */
 export function assignStopReason(params: {
   machineId: string;
   reasonCode: string;
   notes?: string;
+  declaredBy?: string;
 }): boolean {
   const state = store.liveStates.get(params.machineId);
   if (!state) return false;
 
   state.operator_reason = params.reasonCode;
   state.operator_note = params.notes || null;
+  state.declared_by = params.declaredBy || 'Floor Operator';
   state.declared_at = new Date().toISOString();
   state.updated_at = new Date().toISOString();
 
@@ -452,21 +567,86 @@ export function assignStopReason(params: {
   return true;
 }
 
-/**
- * Returns full snapshot of all registered looms and live states
- * Dynamically computes ONLINE / STALE / OFFLINE
- */
+export function recordAuditEntry(entry: Omit<StoredAuditLog, 'id' | 'createdAt'>): StoredAuditLog {
+  const row: StoredAuditLog = {
+    id: `audit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    ...entry,
+    createdAt: new Date().toISOString(),
+  };
+  store.auditLogs.push(row);
+  if (store.auditLogs.length > 500) {
+    store.auditLogs.splice(0, store.auditLogs.length - 500);
+  }
+  persistToDisk();
+  return row;
+}
+
+export function listAuditLogs(): StoredAuditLog[] {
+  return [...store.auditLogs];
+}
+
+export function upsertWeaver(params: {
+  id?: string;
+  fullName: string;
+  employeeCode: string;
+  shiftPreference?: 'SHIFT_A' | 'SHIFT_B' | 'ROTATING';
+}): StoredWeaver {
+  const id = params.id || `weaver-${params.employeeCode.toLowerCase()}`;
+  const existing = store.weavers.get(id);
+  const weaver: StoredWeaver = {
+    id,
+    fullName: params.fullName,
+    employeeCode: params.employeeCode,
+    shiftPreference: params.shiftPreference || existing?.shiftPreference || 'ROTATING',
+    active: true,
+    createdAt: existing?.createdAt || new Date().toISOString(),
+  };
+  store.weavers.set(id, weaver);
+  persistToDisk();
+  return weaver;
+}
+
+export function assignWeaverToLoom(params: {
+  machineId: string;
+  weaverId: string;
+  shiftType: 'SHIFT_A' | 'SHIFT_B';
+}): StoredWeaverAssignment | null {
+  if (!store.looms.has(params.machineId)) return null;
+  const weaver = store.weavers.get(params.weaverId);
+  if (!weaver) return null;
+
+  const key = `${params.machineId}:${params.shiftType}`;
+  const assignment: StoredWeaverAssignment = {
+    machineId: params.machineId,
+    weaverId: weaver.id,
+    weaverName: weaver.fullName,
+    shiftType: params.shiftType,
+    assignedAt: new Date().toISOString(),
+  };
+  store.weaverAssignments.set(key, assignment);
+  persistToDisk();
+  return assignment;
+}
+
+export function getWeaverState() {
+  return {
+    weavers: Array.from(store.weavers.values()),
+    assignments: Array.from(store.weaverAssignments.values()),
+  };
+}
+
 export function getLocalStoreSnapshot() {
   ensureDemoLoom();
 
-  const loomsList: Array<StoredLoom & {
-    liveState: StoredLiveState;
-    connectionStatus: 'ONLINE' | 'STALE' | 'OFFLINE';
-    secondsAgo: number;
-  }> = [];
+  const loomsList: Array<
+    StoredLoom & {
+      liveState: StoredLiveState;
+      connectionStatus: 'ONLINE' | 'STALE' | 'OFFLINE';
+      secondsAgo: number;
+    }
+  > = [];
 
   for (const [mId, loom] of store.looms.entries()) {
-    // The demo loom (DEMO_MODE only) is kept "alive" so the UI can be shown without hardware.
     const isDemo = isDemoMode() && mId === DEMO_MACHINE_ID;
     if (isDemo) {
       loom.last_heartbeat_at = new Date().toISOString();
@@ -483,7 +663,7 @@ export function getLocalStoreSnapshot() {
       total_picks: 0,
       meters_woven: 0,
       last_ts: loom.last_heartbeat_at || loom.created_at,
-      updated_at: loom.last_heartbeat_at || loom.created_at
+      updated_at: loom.last_heartbeat_at || loom.created_at,
     };
 
     if (isDemo) {
@@ -492,8 +672,6 @@ export function getLocalStoreSnapshot() {
     }
 
     const conn = getLoomConnectionStatus(loom.last_heartbeat_at);
-
-    // If offline (>60s), live RPM must be 0 and state OFFLINE
     const effectiveState: 'RUNNING' | 'STOPPED' | 'OFFLINE' =
       conn.status === 'OFFLINE' ? 'OFFLINE' : live.state;
     const effectiveRpm = conn.status === 'OFFLINE' ? 0 : live.rpm;
@@ -504,18 +682,17 @@ export function getLocalStoreSnapshot() {
       liveState: {
         ...live,
         state: effectiveState,
-        rpm: effectiveRpm
+        rpm: effectiveRpm,
       },
       connectionStatus: conn.status,
-      secondsAgo: conn.secondsAgo
+      secondsAgo: conn.secondsAgo,
     });
   }
 
-  // Calculate high-level KPIs strictly from registered looms
   const totalLooms = loomsList.length;
-  const runningCount = loomsList.filter(l => l.liveState.state === 'RUNNING').length;
-  const stoppedCount = loomsList.filter(l => l.liveState.state === 'STOPPED').length;
-  const offlineCount = loomsList.filter(l => l.liveState.state === 'OFFLINE').length;
+  const runningCount = loomsList.filter((l) => l.liveState.state === 'RUNNING').length;
+  const stoppedCount = loomsList.filter((l) => l.liveState.state === 'STOPPED').length;
+  const offlineCount = loomsList.filter((l) => l.liveState.state === 'OFFLINE').length;
 
   let sumRunMs = 0;
   let sumObservedMs = 0;
@@ -523,16 +700,16 @@ export function getLocalStoreSnapshot() {
 
   for (const l of loomsList) {
     totalMeters += l.liveState.meters_woven || 0;
-    // Only measured shift counters count toward efficiency; no invented defaults.
     const runMs = l.liveState.run_ms_shift ?? 0;
     const stopMs = l.liveState.stop_ms_shift ?? 0;
     sumRunMs += runMs;
     sumObservedMs += runMs + stopMs;
   }
 
-  const avgEfficiency = totalLooms > 0 && sumObservedMs > 0
-    ? Number(((sumRunMs / sumObservedMs) * 100).toFixed(1))
-    : null;
+  const avgEfficiency =
+    totalLooms > 0 && sumObservedMs > 0
+      ? Number(((sumRunMs / sumObservedMs) * 100).toFixed(1))
+      : null;
 
   return {
     success: true,
@@ -544,18 +721,16 @@ export function getLocalStoreSnapshot() {
     avgEfficiency,
     totalMeters: Number(totalMeters.toFixed(1)),
     serverTime: new Date().toISOString(),
-    looms: loomsList
+    looms: loomsList,
   };
 }
 
-/**
- * Clear test data (useful for external verification scripts)
- */
 export function clearTestLoom(machineIdOrDeviceId: string): boolean {
   for (const [mId, l] of store.looms.entries()) {
     if (mId === machineIdOrDeviceId || l.device_id === machineIdOrDeviceId) {
       store.looms.delete(mId);
       store.liveStates.delete(mId);
+      store.lastTickServerMs.delete(mId);
       persistToDisk();
       return true;
     }
@@ -563,9 +738,6 @@ export function clearTestLoom(machineIdOrDeviceId: string): boolean {
   return false;
 }
 
-/**
- * Clear all registered looms and state
- */
 export function clearAllLooms(): void {
   if (saveTimer) {
     clearTimeout(saveTimer);
@@ -575,9 +747,15 @@ export function clearAllLooms(): void {
   store.liveStates.clear();
   store.counters = [];
   store.deviceSeqMap.clear();
+  store.lastTickServerMs.clear();
+  store.auditLogs = [];
+  store.weaverAssignments.clear();
+  store.weavers.clear();
   try {
     if (fs.existsSync(DATA_FILE)) {
       fs.unlinkSync(DATA_FILE);
     }
-  } catch {}
+  } catch {
+    // Ignore cleanup errors
+  }
 }

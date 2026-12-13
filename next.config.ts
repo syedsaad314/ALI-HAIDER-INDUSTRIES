@@ -19,6 +19,9 @@ function buildConnectSrc(): string {
   return Array.from(sources).join(" ");
 }
 
+const isPreviewOrNonProd =
+  process.env.VERCEL_ENV === "preview" || process.env.NODE_ENV !== "production";
+
 const securityHeaders = [
   {
     key: "X-DNS-Prefetch-Control",
@@ -46,12 +49,23 @@ const securityHeaders = [
   },
   {
     key: "Content-Security-Policy",
-    value: `default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src ${buildConnectSrc()};`,
+    value: `default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src ${buildConnectSrc()};`,
   },
+  ...(isPreviewOrNonProd
+    ? [
+        {
+          key: "X-Robots-Tag",
+          value: "noindex, nofollow",
+        },
+      ]
+    : []),
 ];
 
 const nextConfig: NextConfig = {
   productionBrowserSourceMaps: false,
+  images: {
+    remotePatterns: [],
+  },
   turbopack: {
     root: import.meta.dirname,
   },

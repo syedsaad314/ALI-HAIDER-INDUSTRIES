@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getServiceSupabase } from '@/lib/supabase-admin';
-import { assignStopReason } from '@/lib/localStore';
+import { assignStopReason, getLocalStoreSnapshot } from '@/lib/localStore';
 import { isUuid } from '@/lib/contract/uuid';
 import {
   authorizeOperatorRequest,
   checkOperatorRateLimit,
   readBoundedJsonBody,
 } from '@/lib/operatorAuth';
+import { logOperatorAudit, sanitizeApiError } from '@/lib/audit';
 import { OperatorReasonCode, OPERATOR_REASON_LABELS } from '@/types';
 
 const DeclareStopSchema = z.object({
@@ -54,14 +55,14 @@ export async function POST(req: NextRequest) {
     const reasonDescription = OPERATOR_REASON_LABELS[reasonCode as OperatorReasonCode];
     const resolvedOperator = operatorName || declaredBy || 'Floor Operator';
 
-    // 1. Update localStore if present
+    const beforeLocal = getLocalStoreSnapshot().looms.find((l) => l.machine_id === machineId)?.liveState || null;
     const updatedLocal = assignStopReason({
       machineId,
       reasonCode,
       notes,
+      declaredBy: resolvedOperator,
     });
 
-    // 2. Persist to Supabase when configured
     const supabase = getServiceSupabase();
     if (supabase) {
       const { data: loomRow, error: lookupError } = await supabase
@@ -140,6 +141,18 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    await logOperatorAudit({
+      req,
+      actor: resolvedOperator,
+      action: 'DECLARE_STOP_REASON',
+      targetTable: 'long_stop_declarations',
+      targetId: machineId,
+      beforeState: beforeLocal
+        ? { operator_reason: beforeLocal.operator_reason ?? null, operator_note: beforeLocal.operator_note ?? null }
+        : null,
+      afterState: { reasonCode, reasonDescription, notes: notes ?? null, declaredAt },
+    });
+
     return NextResponse.json({
       success: true,
       machineId,
@@ -148,9 +161,8 @@ export async function POST(req: NextRequest) {
       declaredAt,
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Server error';
     return NextResponse.json(
-      { success: false, error: 'Server error', message },
+      { success: false, error: sanitizeApiError(err, 'Failed to declare stop reason') },
       { status: 500 },
     );
   }
