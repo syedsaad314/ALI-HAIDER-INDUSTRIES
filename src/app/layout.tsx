@@ -1,11 +1,8 @@
 import type { Metadata, Viewport } from "next";
-import { Inter } from "next/font/google";
 import "./globals.css";
 import { TelemetryProvider } from "@/contexts/TelemetryContext";
 import { Header } from "@/components/Header";
 import { Toaster } from "react-hot-toast";
-
-const inter = Inter({ subsets: ["latin"] });
 
 export const viewport: Viewport = {
   width: "device-width",
@@ -51,7 +48,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className="h-full">
-      <body className={`${inter.className} h-full antialiased bg-[#e8ebf0] text-slate-900 overflow-x-hidden selection:bg-blue-500/20`}>
+      <body className="font-sans h-full antialiased bg-[#e8ebf0] text-slate-900 overflow-x-hidden selection:bg-blue-500/20">
         <a
           href="#main-content"
           className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:rounded-lg focus:bg-slate-900 focus:text-white focus:text-xs focus:font-semibold focus:shadow-lg"
