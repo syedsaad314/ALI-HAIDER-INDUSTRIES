@@ -182,6 +182,8 @@ export interface HardwareDiagnostics {
     piPp: boolean;
     piWd: boolean;
     piFd: boolean;
+    piLd?: boolean;
+    piRes?: boolean;
     lastPulseTs?: string;
     rawPinHistory?: HardwarePinHistoryItem[];
   };
@@ -191,6 +193,7 @@ export interface HardwareDiagnostics {
     piWd: boolean;
     piFd: boolean;
     piLd?: boolean;
+    piRes?: boolean;
     lastPulseTs?: string;
     rawPinHistory?: HardwarePinHistoryItem[];
   };
@@ -304,6 +307,7 @@ export interface TelemetryContextType {
   configureLoom: (
     machineId: string,
     updates: {
+      newMachineId?: string;
       loomNumber?: number;
       family?: string;
       articleName?: string;

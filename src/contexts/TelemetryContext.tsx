@@ -63,6 +63,8 @@ interface RawPinData {
   piPp?: number | boolean;
   piWd?: number | boolean;
   piFd?: number | boolean;
+  piLd?: number | boolean;
+  piRes?: number | boolean;
   rawPinHistory?: Array<{ pin: string; level?: number; state?: number; offsetMsFromStop?: number; ms?: number }>;
 }
 
@@ -204,6 +206,8 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           rawPins.piPp !== undefined ||
           rawPins.piWd !== undefined ||
           rawPins.piFd !== undefined ||
+          rawPins.piLd !== undefined ||
+          rawPins.piRes !== undefined ||
           Array.isArray(rawPins.rawPinHistory));
 
       const counters = shiftCountersRef.current[machineId];
@@ -243,9 +247,9 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         machineId,
         deviceId,
         loomNumber: record.loom_number ?? existing?.loomNumber ?? null,
-        family: record.family || existing?.family || 'OmniPlus-i',
-        sources: record.sources || ['WT32-ETH01'],
-        setRpm: record.set_rpm || 874,
+        family: record.family || existing?.family || 'Unassigned Model',
+        sources: record.sources || ['LDL'],
+        setRpm: record.set_rpm || 650,
         weftDensityPicksPerCm: weftDensity,
         ipAddress: resolvedIp,
         articleName: record.article_name || existing?.articleName || 'Standard Weave',
@@ -284,6 +288,8 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 piPp: Boolean(rawPins.piPp),
                 piWd: Boolean(rawPins.piWd),
                 piFd: Boolean(rawPins.piFd),
+                piLd: Boolean(rawPins.piLd),
+                piRes: Boolean(rawPins.piRes),
                 lastPulseTs: live.last_ts,
                 rawPinHistory: Array.isArray(rawPins.rawPinHistory)
                   ? rawPins.rawPinHistory.map((item) => ({
@@ -298,6 +304,8 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 piPp: Boolean(rawPins.piPp),
                 piWd: Boolean(rawPins.piWd),
                 piFd: Boolean(rawPins.piFd),
+                piLd: Boolean(rawPins.piLd),
+                piRes: Boolean(rawPins.piRes),
                 lastPulseTs: live.last_ts,
                 rawPinHistory: Array.isArray(rawPins.rawPinHistory)
                   ? rawPins.rawPinHistory.map((item) => ({
@@ -643,6 +651,7 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (
       machineId: string,
       updates: {
+        newMachineId?: string;
         loomNumber?: number;
         family?: string;
         articleName?: string;

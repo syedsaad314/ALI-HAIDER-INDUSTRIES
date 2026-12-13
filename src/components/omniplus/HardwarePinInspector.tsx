@@ -32,58 +32,68 @@ export const HardwarePinInspector: React.FC<HardwarePinInspectorProps> = ({ loom
   }
 
   const rawHistory: PinHistoryEntry[] = pinData.rawPinHistory || [];
-  const isLdl = loom.sources.includes('LDL');
-  const gpioMap: Record<string, string> = isLdl
-    ? {
-        PI_STRT: 'GPIO 36',
-        PI_PP: 'GPIO 4 [PCNT]',
-        PI_WD: 'GPIO 32',
-        PI_FD: 'GPIO 33',
-        PI_LD: 'GPIO 35',
-        PI_RES: 'GPIO 39',
-      }
-    : {
-        PI_STRT: 'GPIO 4',
-        PI_PP: 'GPIO 32 [PCNT]',
-        PI_WD: 'GPIO 33',
-        PI_FD: 'GPIO 14',
-      };
+  const gpioMap: Record<string, string> = {
+    PI_STRT: 'GPIO 36',
+    PI_PP: 'GPIO 4 [PCNT]',
+    PI_WD: 'GPIO 32',
+    PI_FD: 'GPIO 33',
+    PI_LD: 'GPIO 35',
+    PI_RES: 'GPIO 39',
+  };
 
   const pins = [
     {
       id: 'PI_STRT',
-      pinNum: `XP Pin 9 -> ${gpioMap.PI_STRT}`,
+      pinNum: `IN1 -> ${gpioMap.PI_STRT}`,
       name: 'Run / Stop Status',
       active: Boolean(pinData.piStrt),
-      description: `SUMO motor drive enable status signal (${gpioMap.PI_STRT})`,
+      description: `Drive enable optocoupler input (${gpioMap.PI_STRT})`,
       activeColor: 'bg-emerald-950/70 text-emerald-300 border-emerald-700/60',
       inactiveColor: 'bg-slate-900/60 text-slate-500 border-slate-800',
     },
     {
       id: 'PI_PP',
-      pinNum: `XP Pin 7 -> ${gpioMap.PI_PP}`,
+      pinNum: `IN2 -> ${gpioMap.PI_PP}`,
       name: 'Pick Pulse (Beat-Up)',
       active: Boolean(pinData.piPp),
-      description: `ESP32 Hardware PCNT counter register (${gpioMap.PI_PP}, 200 APB cycle glitch filter)`,
+      description: `ESP32 Hardware PCNT 1:1 counter (${gpioMap.PI_PP}, glitch-filtered)`,
       activeColor: 'bg-slate-800 text-slate-200 border-slate-600',
       inactiveColor: 'bg-slate-900/60 text-slate-500 border-slate-800',
     },
     {
       id: 'PI_WD',
-      pinNum: `XP Pin 8 -> ${gpioMap.PI_WD}`,
+      pinNum: `IN3 -> ${gpioMap.PI_WD}`,
       name: 'Warp Stop Trigger',
       active: Boolean(pinData.piWd),
-      description: `TSF drop wire bus contact closure (${gpioMap.PI_WD})`,
+      description: `Warp drop wire bus contact closure (${gpioMap.PI_WD})`,
       activeColor: 'bg-red-950/70 text-red-300 border-red-700/60',
       inactiveColor: 'bg-slate-900/60 text-slate-500 border-slate-800',
     },
     {
       id: 'PI_FD',
-      pinNum: `XP Pin 10 -> ${gpioMap.PI_FD}`,
+      pinNum: `IN4 -> ${gpioMap.PI_FD}`,
       name: 'Filling (Weft) Stop',
       active: Boolean(pinData.piFd),
       description: `FD1/FD2 optical sensor arrival check (${gpioMap.PI_FD})`,
       activeColor: 'bg-amber-950/70 text-amber-300 border-amber-700/60',
+      inactiveColor: 'bg-slate-900/60 text-slate-500 border-slate-800',
+    },
+    {
+      id: 'PI_LD',
+      pinNum: `IN5 -> ${gpioMap.PI_LD}`,
+      name: 'Leno / Selvedge Stop',
+      active: Boolean((pinData as { piLd?: boolean }).piLd ?? diag.optocouplerPins?.piLd),
+      description: `Selvedge / leno yarn break channel (${gpioMap.PI_LD})`,
+      activeColor: 'bg-purple-950/70 text-purple-300 border-purple-700/60',
+      inactiveColor: 'bg-slate-900/60 text-slate-500 border-slate-800',
+    },
+    {
+      id: 'PI_RES',
+      pinNum: `IN6 -> ${gpioMap.PI_RES}`,
+      name: 'Auxiliary / Fault Reset',
+      active: Boolean((pinData as { piRes?: boolean }).piRes ?? diag.optocouplerPins?.piRes),
+      description: `Spare isolated optocoupler input (${gpioMap.PI_RES})`,
+      activeColor: 'bg-blue-950/70 text-blue-300 border-blue-700/60',
       inactiveColor: 'bg-slate-900/60 text-slate-500 border-slate-800',
     },
   ];
@@ -123,8 +133,8 @@ export const HardwarePinInspector: React.FC<HardwarePinInspectorProps> = ({ loom
         </div>
       </div>
 
-      {/* 4 Optocoupled Pins Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+      {/* 6-Channel v1.4 Optocoupled Pins Grid */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
         {pins.map((pin) => (
           <div
             key={pin.id}

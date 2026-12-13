@@ -24,6 +24,7 @@ interface MachineMatrixGridProps {
   onConfigureLoom?: (
     machineId: string,
     updates: {
+      newMachineId?: string;
       loomNumber?: number;
       family?: string;
       articleName?: string;
@@ -82,10 +83,13 @@ export const MachineMatrixGrid: React.FC<MachineMatrixGridProps> = ({
 
   // Form states for Configure Loom Modal
   const [configLoomNumber, setConfigLoomNumber] = useState<string>('1');
-  const [configFamily, setConfigFamily] = useState('OmniPlus-i');
-  const [configArticle, setConfigArticle] = useState('Standard Weave');
-  const [configSetRpm, setConfigSetRpm] = useState<string>('874');
+  const [configSerialNumber, setConfigSerialNumber] = useState<string>('');
+  const [configFamily, setConfigFamily] = useState<string>('OmniPlus 800');
+  const [configArticle, setConfigArticle] = useState<string>('Standard Weave');
+  const [configSetRpm, setConfigSetRpm] = useState<string>('650');
   const [configDensity, setConfigDensity] = useState<string>('27.2');
+  const [configWeaverName, setConfigWeaverName] = useState<string>('');
+  const [configWeaverShift, setConfigWeaverShift] = useState<'SHIFT_A' | 'SHIFT_B'>('SHIFT_A');
   const [configError, setConfigError] = useState<string | null>(null);
   const [isConfiguring, setIsConfiguring] = useState(false);
 
@@ -103,10 +107,14 @@ export const MachineMatrixGrid: React.FC<MachineMatrixGridProps> = ({
 
   const openConfigureModal = (loom: LoomClientState) => {
     setConfigLoomNumber(loom.loomNumber !== null ? String(loom.loomNumber) : '');
-    setConfigFamily(loom.family || 'OmniPlus-i');
+    setConfigSerialNumber(loom.machineId);
+    setConfigFamily(
+      loom.family && loom.family !== 'Unassigned Model' ? loom.family : 'OmniPlus 800',
+    );
     setConfigArticle(loom.articleName || 'Standard Weave');
-    setConfigSetRpm(String(loom.setRpm || 874));
+    setConfigSetRpm(String(loom.setRpm || 650));
     setConfigDensity(String(loom.weftDensityPicksPerCm || 27.2));
+    setConfigWeaverName('');
     setConfigError(null);
     setConfiguringMachine(loom);
   };
@@ -217,16 +225,34 @@ export const MachineMatrixGrid: React.FC<MachineMatrixGridProps> = ({
       return;
     }
 
+    const trimmedSerial = configSerialNumber.trim();
+    if (!trimmedSerial || !/^[A-Za-z0-9:_-]{2,50}$/.test(trimmedSerial)) {
+      setConfigError('Serial number must be 2-50 alphanumeric, hyphen, or underscore characters.');
+      return;
+    }
+
     setConfigError(null);
     setIsConfiguring(true);
     try {
       const ok = await onConfigureLoom(configuringMachine.machineId, {
+        newMachineId: trimmedSerial !== configuringMachine.machineId ? trimmedSerial : undefined,
         loomNumber: parsedNumber,
         family: configFamily.trim() || undefined,
         articleName: configArticle.trim() || undefined,
         setRpm: parsedRpm,
         weftDensity: parsedDensity,
       });
+      if (ok && configWeaverName.trim()) {
+        await fetch('/api/operator/weavers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            machineId: trimmedSerial,
+            weaverName: configWeaverName.trim(),
+            shiftType: configWeaverShift,
+          }),
+        });
+      }
       if (ok) {
         setConfiguringMachine(null);
       }
@@ -776,6 +802,24 @@ export const MachineMatrixGrid: React.FC<MachineMatrixGridProps> = ({
             )}
 
             <form onSubmit={handleConfigSubmit} className="space-y-3">
+              <div>
+                <label
+                  htmlFor="config-loom-serial"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Serial number / Machine ID
+                </label>
+                <input
+                  id="config-loom-serial"
+                  type="text"
+                  required
+                  value={configSerialNumber}
+                  onChange={(e) => setConfigSerialNumber(e.target.value)}
+                  placeholder="e.g. PIC-279327 or Loom-Auto-A1B2"
+                  className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-mono font-semibold min-h-[40px] text-slate-900"
+                />
+              </div>
+
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label
@@ -798,15 +842,21 @@ export const MachineMatrixGrid: React.FC<MachineMatrixGridProps> = ({
                     htmlFor="config-loom-family"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    Family
+                    Loom model
                   </label>
-                  <input
+                  <select
                     id="config-loom-family"
-                    type="text"
                     value={configFamily}
                     onChange={(e) => setConfigFamily(e.target.value)}
                     className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-medium text-slate-900 min-h-[40px]"
-                  />
+                  >
+                    <option value="OmniPlus 800">OmniPlus 800</option>
+                    <option value="OmniPlus-i">OmniPlus-i</option>
+                    <option value="OmniPlus Summum">OmniPlus Summum</option>
+                    {!['OmniPlus 800', 'OmniPlus-i', 'OmniPlus Summum'].includes(configFamily) && (
+                      <option value={configFamily}>{configFamily}</option>
+                    )}
+                  </select>
                 </div>
               </div>
 
@@ -864,18 +914,54 @@ export const MachineMatrixGrid: React.FC<MachineMatrixGridProps> = ({
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 min-[360px]:grid-cols-3 gap-2">
+                <div className="min-[360px]:col-span-2">
+                  <label
+                    htmlFor="config-loom-weaver"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Assign weaver (optional)
+                  </label>
+                  <input
+                    id="config-loom-weaver"
+                    type="text"
+                    placeholder="e.g. Muhammad Tariq"
+                    value={configWeaverName}
+                    onChange={(e) => setConfigWeaverName(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-medium text-slate-900 min-h-[40px]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="config-weaver-shift"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Shift
+                  </label>
+                  <select
+                    id="config-weaver-shift"
+                    value={configWeaverShift}
+                    onChange={(e) => setConfigWeaverShift(e.target.value as 'SHIFT_A' | 'SHIFT_B')}
+                    className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-medium text-slate-900 min-h-[40px]"
+                  >
+                    <option value="SHIFT_A">Shift A</option>
+                    <option value="SHIFT_B">Shift B</option>
+                  </select>
+                </div>
+              </div>
+
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() => setConfiguringMachine(null)}
-                  className="px-3.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer min-h-[40px]"
+                  className="px-3.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer min-h-[44px]"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isConfiguring}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm transition-colors cursor-pointer min-h-[40px] disabled:opacity-50"
+                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm transition-colors cursor-pointer min-h-[44px] disabled:opacity-50"
                 >
                   {isConfiguring ? 'Saving...' : 'Save configuration'}
                 </button>

@@ -10,7 +10,7 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 import { useTelemetry } from '../contexts/TelemetryContext';
-import { Radio } from 'lucide-react';
+import { Download, Printer, Radio } from 'lucide-react';
 
 export const AnalyticsDashboard: React.FC = () => {
   const { looms, shiftKpis, systemStatus } = useTelemetry();
@@ -106,11 +106,27 @@ export const AnalyticsDashboard: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
-          <div className="bg-white px-3 py-1.5 rounded-lg border border-slate-200/90 text-xs font-medium text-slate-700 shadow-sm flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto print:hidden">
+          <div className="bg-white px-3 py-1.5 min-h-[38px] rounded-lg border border-slate-200/90 text-xs font-medium text-slate-700 shadow-sm flex items-center gap-1.5">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
             <span className="font-mono text-slate-900 font-semibold">{shiftKpis.shift.name}</span>
           </div>
+          <a
+            href="/api/reports/shift?format=csv"
+            download
+            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-800 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          >
+            <Download size={14} />
+            <span>Export CSV</span>
+          </a>
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg bg-slate-900 hover:bg-slate-800 text-xs font-semibold text-white shadow-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          >
+            <Printer size={14} />
+            <span>Print Report</span>
+          </button>
         </div>
       </div>
 
