@@ -93,4 +93,6 @@ BEGIN
         'looms', COALESCE(looms_data, '[]'::json)
     );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp;
+
+REVOKE ALL ON FUNCTION public.get_latest_factory_state() FROM PUBLIC, anon;

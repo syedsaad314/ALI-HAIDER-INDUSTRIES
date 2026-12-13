@@ -7,7 +7,8 @@ DROP VIEW IF EXISTS loom_shift_metrics;
 -- Aligned with Ali Haider Industries 12-Hour Shifts:
 -- Shift A: 08:00 - 20:00 PKT (03:00 - 15:00 UTC)
 -- Shift B: 20:00 - 08:00 PKT (15:00 - 03:00 UTC next day)
-CREATE OR REPLACE VIEW loom_shift_metrics AS
+CREATE OR REPLACE VIEW loom_shift_metrics
+WITH (security_invoker = true) AS
 WITH current_shift_boundary AS (
     SELECT 
         CASE 

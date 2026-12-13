@@ -7,6 +7,7 @@ CREATE OR REPLACE FUNCTION calculate_shift_kpis(
 )
 RETURNS JSON
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 DECLARE
     now_pkt TIMESTAMP WITH TIME ZONE := NOW() AT TIME ZONE 'Asia/Karachi';

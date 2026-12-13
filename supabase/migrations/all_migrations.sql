@@ -140,3 +140,6 @@ CREATE POLICY "Allow service role all on events" ON loom_events FOR ALL USING ((
 CREATE POLICY "Allow service role all on downtime" ON downtime_logs FOR ALL USING ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role')) WITH CHECK ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role'));
 CREATE POLICY "Allow service role all on declarations" ON long_stop_declarations FOR ALL USING ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role')) WITH CHECK ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role'));
 CREATE POLICY "Allow service role all on gateway health" ON gateway_health FOR ALL USING ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role')) WITH CHECK ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role'));
+
+-- Note: Run 006_contract_v1.sql, 007_rls_security_hardening.sql, and 008_enterprise_scada_hardening.sql
+-- in order for Contract v1 RPCs, replay ledger, weaver assignments, audit logs, and FK indexes.

@@ -134,10 +134,10 @@ CREATE POLICY "Allow public read access on declarations" ON long_stop_declaratio
 CREATE POLICY "Allow public read access on gateway health" ON gateway_health FOR SELECT USING (true);
 
 -- Writes restricted to service_role and backend API
-CREATE POLICY "Allow service role all on looms" ON looms FOR ALL USING (auth.role() = 'service_role' OR current_user = 'postgres' OR current_user = 'service_role') WITH CHECK (true);
-CREATE POLICY "Allow service role all on live state" ON loom_live_state FOR ALL USING (auth.role() = 'service_role' OR current_user = 'postgres' OR current_user = 'service_role') WITH CHECK (true);
-CREATE POLICY "Allow service role all on counters" ON loom_minute_counters FOR ALL USING (auth.role() = 'service_role' OR current_user = 'postgres' OR current_user = 'service_role') WITH CHECK (true);
-CREATE POLICY "Allow service role all on events" ON loom_events FOR ALL USING (auth.role() = 'service_role' OR current_user = 'postgres' OR current_user = 'service_role') WITH CHECK (true);
-CREATE POLICY "Allow service role all on downtime" ON downtime_logs FOR ALL USING (auth.role() = 'service_role' OR current_user = 'postgres' OR current_user = 'service_role') WITH CHECK (true);
-CREATE POLICY "Allow service role all on declarations" ON long_stop_declarations FOR ALL USING (auth.role() = 'service_role' OR current_user = 'postgres' OR current_user = 'service_role') WITH CHECK (true);
-CREATE POLICY "Allow service role all on gateway health" ON gateway_health FOR ALL USING (auth.role() = 'service_role' OR current_user = 'postgres' OR current_user = 'service_role') WITH CHECK (true);
+CREATE POLICY "Allow service role all on looms" ON looms FOR ALL USING ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role')) WITH CHECK ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role'));
+CREATE POLICY "Allow service role all on live state" ON loom_live_state FOR ALL USING ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role')) WITH CHECK ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role'));
+CREATE POLICY "Allow service role all on counters" ON loom_minute_counters FOR ALL USING ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role')) WITH CHECK ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role'));
+CREATE POLICY "Allow service role all on events" ON loom_events FOR ALL USING ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role')) WITH CHECK ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role'));
+CREATE POLICY "Allow service role all on downtime" ON downtime_logs FOR ALL USING ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role')) WITH CHECK ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role'));
+CREATE POLICY "Allow service role all on declarations" ON long_stop_declarations FOR ALL USING ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role')) WITH CHECK ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role'));
+CREATE POLICY "Allow service role all on gateway health" ON gateway_health FOR ALL USING ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role')) WITH CHECK ((SELECT auth.role()) = 'service_role' OR current_user IN ('postgres', 'service_role'));
