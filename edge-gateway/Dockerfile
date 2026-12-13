@@ -48,8 +48,8 @@ WORKDIR /app
 ENV NODE_ENV=production \
     EDGE_GATEWAY_HTTP_PORT=4841 \
     SQLITE_DB_PATH=/app/data/sqlite/outbox.db \
-    GATEWAY_MODE=HYBRID \
-    PILOT_LOOM_ID=PIC-427708
+    FIRMWARE_OTA_DIR=/app/firmware \
+    GATEWAY_MODE=LIVE
 
 # Create SQLite WAL storage directory with proper permissions for the node user
 RUN mkdir -p /app/data/sqlite && \

@@ -310,31 +310,12 @@ export function generateMinuteCounter(dev: LoomDeviceState): CanonicalEnvelope<a
 }
 
 export function startDeviceDrivers() {
-  console.log('⚡ Starting high-speed device simulation for 36 Picanol Looms...');
+  console.info('[SIM] Starting explicit CLI bench simulation driver...');
 
-  let tick = 0;
   setInterval(() => {
-    tick++;
     mockLoomDevices.forEach((dev) => {
       mutateDevice(dev);
       updateLoomCache({ ...dev });
     });
-
-    // Ambient update
-    updateAmbientCache({
-      main_air_pressure_bar: Number((7.35 + (Math.random() * 0.2 - 0.1)).toFixed(2)),
-      hall_temperature_celsius: 27.8,
-      hall_humidity_percentage: 68.2
-    });
-
-    // Solar update
-    const hour = new Date().getHours();
-    const solarKw = (hour >= 6 && hour <= 18) ? 180 + Math.random() * 30 : 0;
-    updateSolarCache({
-      current_generation_kw: Number(solarKw.toFixed(1)),
-      daily_yield_kwh: 1250,
-      factory_load_kw: 315
-    });
-
   }, 1000);
 }

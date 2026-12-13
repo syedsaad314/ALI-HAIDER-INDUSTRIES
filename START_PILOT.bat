@@ -3,9 +3,9 @@ setlocal enabledelayedexpansion
 title WEAVESYNC SCADA - Factory Pilot Launcher (Ali Haider Industries)
 
 echo ==============================================================================
-echo   WEAVESYNC SCADA - LOCAL PILOT LAUNCHER (DELL LATITUDE 7390)
+echo   WEAVESYNC SCADA - LOCAL PILOT LAUNCHER (ZERO-MOCK LIVE MODE)
 echo   Client: Ali Haider Industries (SITE Area, Karachi)
-echo   Hardware Target: OmniPlus-i Loom 1 (PIC-427708)
+echo   Targets: Picanol OmniPlus 800 / OmniPlus-i / OmniPlus Summum
 echo ==============================================================================
 echo.
 
@@ -18,11 +18,16 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-:: 2. Check Node.js Runtime Version (Requires Node 22+ for native node:sqlite)
+:: 2. Verify Node.js >= v22.5 (required for native node:sqlite WAL)
 for /f "tokens=*" %%v in ('node -v 2^>nul') do set NODE_VER=%%v
 echo [SYSTEM] Detected Node.js Runtime: %NODE_VER%
 if "%NODE_VER%"=="" (
     echo [ERROR] Node.js is not installed or not in system PATH!
+    pause
+    exit /b 1
+)
+node -e "const [maj,min]=process.versions.node.split('.').map(Number); if(maj<22||(maj===22&&min<5)){console.error('[ERROR] Node >= v22.5 required for node:sqlite. Found v'+process.versions.node);process.exit(1);}"
+if %errorlevel% neq 0 (
     pause
     exit /b 1
 )
@@ -33,13 +38,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$adapter = Get-NetAdapte
 
 :: 4. Configure Windows Firewall Rules for SCADA Ports
 echo [STEP 2/4] Opening Windows Firewall for SCADA Ports (3000, 4841, 1883)...
+netsh advfirewall firewall delete rule name="WeaveSync-SCADA-3000" >nul 2>&1
+netsh advfirewall firewall delete rule name="WeaveSync-Bridge-4841" >nul 2>&1
+netsh advfirewall firewall delete rule name="WeaveSync-MQTT-1883" >nul 2>&1
 netsh advfirewall firewall add rule name="WeaveSync-SCADA-3000" dir=in action=allow protocol=TCP localport=3000 >nul 2>&1
 netsh advfirewall firewall add rule name="WeaveSync-Bridge-4841" dir=in action=allow protocol=TCP localport=4841 >nul 2>&1
 netsh advfirewall firewall add rule name="WeaveSync-MQTT-1883" dir=in action=allow protocol=TCP localport=1883 >nul 2>&1
 
-:: 5. Launch Edge Gateway in a New Window
-echo [STEP 3/4] Spawning Edge Gateway Service in HYBRID Mode (Port 4841)...
-start "WeaveSync Edge Gateway" cmd /c "cd /d %~dp0edge-gateway && set GATEWAY_MODE=HYBRID && set PILOT_LOOM_ID=PIC-427708 && npm run dev"
+:: 5. Launch Edge Gateway in a New Window (LIVE Zero-Mock Mode)
+echo [STEP 3/4] Spawning Edge Gateway Service in LIVE Mode (Port 4841)...
+start "WeaveSync Edge Gateway" cmd /c "cd /d %~dp0edge-gateway && set GATEWAY_MODE=LIVE && npm run dev"
 
 :: 6. Launch Next.js SCADA Web Dashboard binding to 0.0.0.0:3000
 echo [STEP 4/4] Starting Next.js SCADA Application (0.0.0.0:3000)...
@@ -48,7 +56,7 @@ echo ===========================================================================
 echo   PILOT ACCESS URLs:
 echo   - Laptop Browser:  http://localhost:3000
 echo   - Direct Ethernet: http://192.168.10.1:3000
-echo   - CEO Smartphone:  http://192.168.137.1:3000 (Connect to Hotspot 'WeaveSync-Pilot')
+echo   - OTA Manifest:    http://192.168.10.1:4841/firmware/manifest.json
 echo ==============================================================================
 echo.
 

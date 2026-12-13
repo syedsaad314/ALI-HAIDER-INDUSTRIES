@@ -17,7 +17,7 @@ NC='\033[0m' # No Color
 
 echo -e "${BLUE}==============================================================================${NC}"
 echo -e "${BLUE}  WEAVESYNC SCADA - UBUNTU 24.04 LTS EDGE GATEWAY PROVISIONING               ${NC}"
-echo -e "${BLUE}  Client: Ali Haider Industries | Hardware Node Target: OmniPlus-i           ${NC}"
+echo -e "${BLUE}  Client: Ali Haider Industries | Zero-Mock Live Edge Gateway                 ${NC}"
 echo -e "${BLUE}==============================================================================${NC}"
 
 # ------------------------------------------------------------------------------
@@ -106,10 +106,11 @@ ufw status verbose
 # ------------------------------------------------------------------------------
 echo -e "\n${YELLOW}[STEP 4/6] Initialising Persistent Storage Volumes & Permissions...${NC}"
 
-# SQLite WAL database directory (mapped to node user UID 1000 in Docker)
-mkdir -p "$SCRIPT_DIR/data/sqlite"
-chown -R 1000:1000 "$SCRIPT_DIR/data/sqlite"
-chmod -R 775 "$SCRIPT_DIR/data/sqlite"
+# SQLite WAL database directory + daily backup directory
+mkdir -p "$SCRIPT_DIR/data/sqlite" "$SCRIPT_DIR/data/backups" "$SCRIPT_DIR/firmware-ota"
+chown -R 1000:1000 "$SCRIPT_DIR/data/sqlite" "$SCRIPT_DIR/data/backups"
+chmod -R 775 "$SCRIPT_DIR/data/sqlite" "$SCRIPT_DIR/data/backups"
+chmod +x "$SCRIPT_DIR/backup-sqlite.sh" || true
 
 # Mosquitto broker persistence & log directories (mapped to mosquitto user UID 1883 in Docker)
 mkdir -p "$SCRIPT_DIR/mosquitto/data"
@@ -130,14 +131,16 @@ fi
 # ------------------------------------------------------------------------------
 echo -e "\n${YELLOW}[STEP 5/6] Verifying Gateway Environment Configuration...${NC}"
 if [ ! -f "$SCRIPT_DIR/.env" ]; then
-    echo -e "${YELLOW}[WARN] .env not found. Generating default pilot configuration...${NC}"
+    echo -e "${YELLOW}[WARN] .env not found. Generating default LIVE configuration...${NC}"
     cat <<EOF > "$SCRIPT_DIR/.env"
 # WeaveSync SCADA Industrial Gateway Environment
-GATEWAY_MODE=HYBRID
-PILOT_LOOM_ID=PIC-427708
+GATEWAY_MODE=LIVE
 EDGE_GATEWAY_HTTP_PORT=4841
 MQTT_BROKER_URL=mqtt://mqtt-broker:1883
 SQLITE_DB_PATH=/app/data/sqlite/outbox.db
+APP_URL=https://ali-haider-industries.vercel.app
+INGEST_API_KEY=
+CRON_SECRET=
 SUPABASE_URL=
 SUPABASE_SERVICE_ROLE_KEY=
 EOF
@@ -178,6 +181,12 @@ systemctl daemon-reload
 systemctl enable weavesync-gateway.service
 echo -e "${GREEN}[OK] weavesync-gateway.service enabled for boot persistence.${NC}"
 
+# Install daily SQLite online backup cron job (02:15 PKT / 21:15 UTC) with 14-day retention
+cat <<EOF > /etc/cron.d/weavesync-sqlite-backup
+15 21 * * * root SQLITE_DB_PATH="$SCRIPT_DIR/data/sqlite/outbox.db" SQLITE_BACKUP_DIR="$SCRIPT_DIR/data/backups" BACKUP_RETENTION_DAYS=14 bash "$SCRIPT_DIR/backup-sqlite.sh" >> /var/log/weavesync-backup.log 2>&1
+EOF
+chmod 644 /etc/cron.d/weavesync-sqlite-backup
+
 echo -e "\n${BLUE}Waiting for services to report HEALTHY (10 seconds)...${NC}"
 sleep 10
 
@@ -192,4 +201,4 @@ curl -s http://localhost:4841/health | jq . || true
 echo -e "\n${BLUE}Next Steps for Factory Deployment:${NC}"
 echo "1. Connect WT32-ETH01 Ethernet cable into the Gateway switch."
 echo "2. Tail live gateway logs using: docker compose -f $SCRIPT_DIR/docker-compose.yml logs -f"
-echo "3. Verify live hardware envelopes are arriving for Loom 1 (PIC-427708)."
+echo "3. Verify live auto-registered hardware nodes via GET http://localhost:4841/health"

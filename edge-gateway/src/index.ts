@@ -1,13 +1,9 @@
 import { createClient } from '@supabase/supabase-js';
 import * as dotenv from 'dotenv';
-import { 
-  startDeviceDrivers, 
-  mockLoomDevices, 
-  generateMinuteCounter, 
-  generateUuidV7,
-  OFFICIAL_FLEET_36,
+import {
+  startDeviceDrivers,
   liveHardwareLooms,
-  setGatewayMode
+  setGatewayMode,
 } from './mock-devices';
 import { outbox } from './outbox';
 import { TelemetryCollector } from './collector';
@@ -21,8 +17,9 @@ const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PU
 export const supabase = supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
 
 export type GatewayMode = 'SIM' | 'HYBRID' | 'LIVE';
-export const GATEWAY_MODE: GatewayMode = (process.env.GATEWAY_MODE as GatewayMode) || 'HYBRID';
-export const PILOT_LOOM_ID = process.env.PILOT_LOOM_ID || 'PIC-427708';
+const rawMode = (process.env.GATEWAY_MODE || 'LIVE').toUpperCase();
+export const GATEWAY_MODE: GatewayMode =
+  rawMode === 'SIM' || rawMode === 'HYBRID' || rawMode === 'LIVE' ? rawMode : 'LIVE';
 export const HTTP_PORT = Number(process.env.EDGE_GATEWAY_HTTP_PORT || 4841);
 
 setGatewayMode(GATEWAY_MODE);
@@ -100,103 +97,131 @@ export interface LoomDeviceState {
   isLiveHardware?: boolean;
 }
 
-export interface AmbientState {
-  main_air_pressure_bar: number;
-  hall_temperature_celsius: number;
-  hall_humidity_percentage: number;
-}
-
-export interface SolarState {
-  current_generation_kw: number;
-  daily_yield_kwh: number;
-  factory_load_kw: number;
-}
-
 const telemetryCache = {
   looms: new Map<string, LoomDeviceState>(),
-  ambient: null as AmbientState | null,
-  solar: null as SolarState | null,
 };
 
-export function updateLoomCache(data: LoomDeviceState) {
+export function updateLoomCache(data: LoomDeviceState): void {
   telemetryCache.looms.set(data.machineId, data);
 }
 
-export function updateAmbientCache(data: AmbientState) {
-  telemetryCache.ambient = data;
+export function updateAmbientCache(): void {
+  // Placeholder retained for collector driver compatibility; no fake ambient values generated.
 }
 
-export function updateSolarCache(data: SolarState) {
-  telemetryCache.solar = data;
+export function updateSolarCache(): void {
+  // Solar telemetry removed per zero-mock specification.
 }
 
 let collector: TelemetryCollector | null = null;
+let heartbeatTimer: NodeJS.Timeout | null = null;
+let shiftCronTimer: NodeJS.Timeout | null = null;
+let shiftReportLock = false;
+let lastShiftTriggeredKey = '';
 
-async function startHeartbeatLoop() {
+function startHeartbeatLoop(): void {
   let tick = 0;
-  setInterval(async () => {
+  heartbeatTimer = setInterval(() => {
     tick++;
+    if (tick % 15 !== 0) return;
+
     const now = new Date().toISOString();
     const allCached = Array.from(telemetryCache.looms.values());
-    const runningCount = allCached.filter(l => l.state === 'RUNNING').length;
+    const runningCount = allCached.filter((l) => l.state === 'RUNNING').length;
     const stats = outbox.getStats();
 
-    if (tick % 15 === 0) {
-      if (supabase) {
-        try {
-          await supabase.from('gateway_health').upsert({
+    if (supabase) {
+      void supabase
+        .from('gateway_health')
+        .upsert(
+          {
             gateway_id: 'AHI-GW-01',
             last_seen_at: now,
-            status: 'ONLINE',
+            status: stats.integrityOk ? 'ONLINE' : 'DEGRADED',
             connected_devices: allCached.length,
             metadata: {
               uptimeSeconds: tick,
               mode: GATEWAY_MODE,
               activeLooms: runningCount,
               liveHardwareLooms: Array.from(liveHardwareLooms),
-              outboxPending: stats.pendingCount
-            }
-          }, { onConflict: 'gateway_id' });
-        } catch {
-          // Handled gracefully
-        }
-      }
-
-      console.log(`💓 [HEARTBEAT] Gateway AHI-GW-01 | Mode: ${GATEWAY_MODE} | Looms: ${allCached.length} (${runningCount} RUNNING) | Outbox Pending: ${stats.pendingCount}`);
+              outboxPending: stats.pendingCount,
+              outboxDlq: stats.dlqCount,
+            },
+          },
+          { onConflict: 'gateway_id' },
+        )
+        .then(undefined, () => undefined);
     }
+
+    console.info(
+      `[HEARTBEAT] AHI-GW-01 | Mode:${GATEWAY_MODE} | ActiveLooms:${allCached.length} | Pending:${stats.pendingCount} | DLQ:${stats.dlqCount}`,
+    );
   }, 1000);
 }
 
-async function main() {
-  console.log(`================================================================`);
-  console.log(`  WEAVESYNC SCADA EDGE GATEWAY (ALI HAIDER INDUSTRIES - v1.0)   `);
-  console.log(`  Mode: ${GATEWAY_MODE} | Pilot Node: ${PILOT_LOOM_ID} | Port: ${HTTP_PORT}`);
-  console.log(`================================================================`);
+function startShiftReportScheduler(): void {
+  shiftCronTimer = setInterval(() => {
+    const now = new Date();
+    const pkt = new Date(now.getTime() + 5 * 3600 * 1000);
+    const hour = pkt.getUTCHours();
+    const minute = pkt.getUTCMinutes();
+    const dateKey = pkt.toISOString().slice(0, 10);
 
-  // 1. Initialise SQLite WAL Outbox Service
+    // Trigger strictly at 08:00 PKT and 20:00 PKT with overlap lock
+    if ((hour === 8 || hour === 20) && minute === 0) {
+      const slotKey = `${dateKey}-${hour}`;
+      if (slotKey === lastShiftTriggeredKey || shiftReportLock) return;
+
+      lastShiftTriggeredKey = slotKey;
+      shiftReportLock = true;
+      const appUrl = process.env.APP_URL || 'http://127.0.0.1:3000';
+      const cronSecret = process.env.CRON_SECRET;
+
+      const headers: Record<string, string> = {};
+      if (cronSecret) headers.Authorization = `Bearer ${cronSecret}`;
+
+      void fetch(`${appUrl.replace(/\/$/, '')}/api/cron/shift-report`, {
+        method: 'POST',
+        headers,
+        signal: AbortSignal.timeout(10_000),
+      })
+        .then((res) => {
+          console.info(`[SHIFT-CRON] Triggered ${slotKey} -> HTTP ${res.status}`);
+        })
+        .catch((err: unknown) => {
+          console.warn('[SHIFT-CRON] Dispatch warning:', err instanceof Error ? err.message : err);
+        })
+        .finally(() => {
+          shiftReportLock = false;
+        });
+    }
+  }, 30_000);
+}
+
+async function main(): Promise<void> {
+  console.info(`[GATEWAY] Starting WeaveSync SCADA Edge Gateway (mode=${GATEWAY_MODE}, port=${HTTP_PORT})`);
+
   outbox.init(process.env.SQLITE_DB_PATH);
 
-  // 2. Start Hardware / Simulated Device Drivers
-  startDeviceDrivers();
+  if (GATEWAY_MODE !== 'LIVE') {
+    startDeviceDrivers();
+  }
 
-  // 3. Start Telemetry Collector (HTTP & Device Ingest)
   collector = new TelemetryCollector({
     httpPort: HTTP_PORT,
     mode: GATEWAY_MODE,
-    pilotLoomId: PILOT_LOOM_ID
   });
   collector.start();
 
-  // 4. Start Telemetry Forwarder (Outbox -> Cloud / Database)
   forwarder.start(1000);
-
-  // 5. Start Gateway Health & Heartbeat Loop
   startHeartbeatLoop();
+  startShiftReportScheduler();
 }
 
-// Graceful process termination handling
 const handleShutdown = (signal: string) => {
-  console.log(`\n🛑 Received ${signal}. Shutting down edge gateway cleanly...`);
+  console.info(`[GATEWAY] Received ${signal}; shutting down.`);
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  if (shiftCronTimer) clearInterval(shiftCronTimer);
   if (collector) collector.stop();
   forwarder.stop();
   outbox.close();
@@ -207,8 +232,8 @@ process.on('SIGINT', () => handleShutdown('SIGINT'));
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 
 if (require.main === module) {
-  main().catch(err => {
-    console.error('Fatal crash in Edge Gateway:', err);
+  main().catch((err) => {
+    console.error('Fatal error in Edge Gateway:', err);
     process.exit(1);
   });
 }

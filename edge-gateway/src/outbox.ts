@@ -19,22 +19,44 @@ export interface OutboxStats {
   pendingCount: number;
   sentCount: number;
   failedCount: number;
+  dlqCount: number;
   totalCount: number;
   dbPath: string;
   walEnabled: boolean;
+  integrityOk: boolean;
+}
+
+export interface OutboxEnvelopeInput {
+  schema: string;
+  msgId: string;
+  machineId?: string | null;
+  source?: string;
+  gatewayId?: string;
+  deviceId?: string | null;
+  seq?: number;
+  ts?: string;
+  tsQuality?: string;
+  replayed?: boolean;
+  data?: unknown;
 }
 
 class SqliteOutbox {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private db: any = null;
-  private dbPath: string = '';
-  private initialized: boolean = false;
+  private dbPath = '';
+  private initialized = false;
+  private integrityOk = true;
   private memoryFallbackQueue: OutboxRow[] = [];
-  private fallbackIdCounter: number = 1;
+  private memoryDlq: Array<{ msg_id: string; reason: string; created_at: string }> = [];
+  private fallbackIdCounter = 1;
 
   public init(customDbPath?: string): void {
     if (this.initialized) return;
 
-    this.dbPath = customDbPath || process.env.SQLITE_DB_PATH || path.join(process.cwd(), 'data', 'sqlite', 'outbox.db');
+    this.dbPath =
+      customDbPath ||
+      process.env.SQLITE_DB_PATH ||
+      path.join(process.cwd(), 'data', 'sqlite', 'outbox.db');
     const dbDir = path.dirname(this.dbPath);
 
     try {
@@ -42,18 +64,33 @@ class SqliteOutbox {
         fs.mkdirSync(dbDir, { recursive: true });
       }
 
-      // Dynamically load node:sqlite (native in Node.js 22 LTS)
+      // Snapshot existing DB before applying local schema updates
+      if (fs.existsSync(this.dbPath)) {
+        const snapshotPath = `${this.dbPath}.pre-migration.bak`;
+        try {
+          fs.copyFileSync(this.dbPath, snapshotPath);
+        } catch {
+          // Non-fatal if filesystem is temporarily constrained
+        }
+      }
+
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { DatabaseSync } = require('node:sqlite');
       this.db = new DatabaseSync(this.dbPath);
 
-      // Configure Write-Ahead Logging (WAL) for high performance & crash resiliency
       this.db.exec('PRAGMA journal_mode = WAL;');
       this.db.exec('PRAGMA synchronous = NORMAL;');
       this.db.exec('PRAGMA temp_store = MEMORY;');
       this.db.exec('PRAGMA busy_timeout = 5000;');
 
-      // Create Outbox Table & Indices
+      const integrityRow = this.db.prepare('PRAGMA integrity_check;').get() as
+        | { integrity_check?: string }
+        | undefined;
+      this.integrityOk = integrityRow?.integrity_check === 'ok';
+      if (!this.integrityOk) {
+        console.error('[OUTBOX] CRITICAL: SQLite PRAGMA integrity_check reported issues:', integrityRow);
+      }
+
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS outbox_messages (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -69,31 +106,39 @@ class SqliteOutbox {
           error_message TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS outbox_dlq (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          msg_id TEXT UNIQUE NOT NULL,
+          schema TEXT NOT NULL,
+          machine_id TEXT,
+          source TEXT,
+          payload TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          moved_at TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_outbox_status_created ON outbox_messages(status, created_at);
         CREATE INDEX IF NOT EXISTS idx_outbox_machine_id ON outbox_messages(machine_id);
+        CREATE INDEX IF NOT EXISTS idx_dlq_moved_at ON outbox_dlq(moved_at);
       `);
 
       this.initialized = true;
-      console.log(`📦 [OUTBOX] SQLite Outbox initialised with WAL mode at: ${this.dbPath}`);
-    } catch (err: any) {
-      console.warn(`⚠️ [OUTBOX] native node:sqlite not available (${err.message}). Using resilient in-memory queue.`);
+      console.info(`[OUTBOX] SQLite WAL ready at ${this.dbPath} (integrityOk=${this.integrityOk})`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[OUTBOX] node:sqlite unavailable (${msg}); using bounded memory queue.`);
       this.initialized = true;
     }
   }
 
-  public enqueue(envelope: {
-    schema: string;
-    msgId: string;
-    machineId?: string | null;
-    source?: string;
-    [key: string]: any;
-  }): boolean {
+  public enqueue(envelope: OutboxEnvelopeInput): boolean {
     const now = new Date().toISOString();
     const payloadStr = JSON.stringify(envelope);
-    const msgId = envelope.msgId || `${envelope.machineId || 'UNK'}-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-    const schema = envelope.schema || 'ahi.generic/1.0';
+    const msgId =
+      envelope.msgId || `${envelope.machineId || 'NODE'}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const schema = envelope.schema || 'ahi.loom.state/1.0';
     const machineId = envelope.machineId || null;
-    const source = envelope.source || 'GATEWAY';
+    const source = envelope.source || 'LDL';
 
     if (this.db) {
       try {
@@ -104,34 +149,32 @@ class SqliteOutbox {
         `);
         stmt.run(msgId, schema, machineId, source, payloadStr, now);
         return true;
-      } catch (err: any) {
-        console.error(`❌ [OUTBOX] Failed to insert message ${msgId}:`, err.message);
+      } catch (err: unknown) {
+        console.error('[OUTBOX] Write failed (disk full/busy):', err instanceof Error ? err.message : err);
         return false;
       }
-    } else {
-      // Memory fallback
-      this.memoryFallbackQueue.push({
-        id: this.fallbackIdCounter++,
-        msg_id: msgId,
-        schema,
-        machine_id: machineId || '',
-        source,
-        payload: payloadStr,
-        status: 'PENDING',
-        retry_count: 0,
-        created_at: now,
-        sent_at: null,
-        error_message: null
-      });
-      // Cap memory queue to prevent unbounded growth
-      if (this.memoryFallbackQueue.length > 10000) {
-        this.memoryFallbackQueue.shift();
-      }
-      return true;
     }
+
+    this.memoryFallbackQueue.push({
+      id: this.fallbackIdCounter++,
+      msg_id: msgId,
+      schema,
+      machine_id: machineId || '',
+      source,
+      payload: payloadStr,
+      status: 'PENDING',
+      retry_count: 0,
+      created_at: now,
+      sent_at: null,
+      error_message: null,
+    });
+    if (this.memoryFallbackQueue.length > 10000) {
+      this.memoryFallbackQueue.shift();
+    }
+    return true;
   }
 
-  public getPending(limit = 100): OutboxRow[] {
+  public getPending(limit = 50): OutboxRow[] {
     if (this.db) {
       try {
         const stmt = this.db.prepare(`
@@ -142,15 +185,12 @@ class SqliteOutbox {
           LIMIT ?
         `);
         return stmt.all(limit) as OutboxRow[];
-      } catch (err: any) {
-        console.error(`❌ [OUTBOX] Query pending failed:`, err.message);
+      } catch (err: unknown) {
+        console.error('[OUTBOX] Query pending failed:', err instanceof Error ? err.message : err);
         return [];
       }
-    } else {
-      return this.memoryFallbackQueue
-        .filter(r => r.status === 'PENDING')
-        .slice(0, limit);
     }
+    return this.memoryFallbackQueue.filter((r) => r.status === 'PENDING').slice(0, limit);
   }
 
   public markSent(ids: number[]): void {
@@ -161,99 +201,138 @@ class SqliteOutbox {
       try {
         const placeholders = ids.map(() => '?').join(',');
         const stmt = this.db.prepare(`
-          UPDATE outbox_messages 
+          UPDATE outbox_messages
           SET status = 'SENT', sent_at = ?
           WHERE id IN (${placeholders})
         `);
         stmt.run(now, ...ids);
 
-        // Periodically purge sent messages older than 24 hours to keep DB compact
         this.db.exec(`
-          DELETE FROM outbox_messages 
+          DELETE FROM outbox_messages
           WHERE status = 'SENT' AND datetime(sent_at) < datetime('now', '-1 day')
         `);
-      } catch (err: any) {
-        console.error(`❌ [OUTBOX] markSent failed:`, err.message);
+      } catch (err: unknown) {
+        console.error('[OUTBOX] markSent failed:', err instanceof Error ? err.message : err);
       }
-    } else {
-      const idSet = new Set(ids);
-      this.memoryFallbackQueue = this.memoryFallbackQueue.filter(r => !idSet.has(r.id));
+      return;
     }
+
+    const idSet = new Set(ids);
+    this.memoryFallbackQueue = this.memoryFallbackQueue.filter((r) => !idSet.has(r.id));
   }
 
-  public markFailed(id: number, error: string): void {
+  public moveToDlq(row: OutboxRow, reason: string): void {
+    const movedAt = new Date().toISOString();
+    if (this.db) {
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO outbox_dlq (msg_id, schema, machine_id, source, payload, reason, moved_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(msg_id) DO NOTHING`,
+          )
+          .run(row.msg_id, row.schema, row.machine_id, row.source, row.payload, reason.slice(0, 500), movedAt);
+        this.db.prepare(`DELETE FROM outbox_messages WHERE id = ?`).run(row.id);
+      } catch (err: unknown) {
+        console.error('[OUTBOX] moveToDlq failed:', err instanceof Error ? err.message : err);
+      }
+      return;
+    }
+
+    this.memoryDlq.push({ msg_id: row.msg_id, reason, created_at: movedAt });
+    this.memoryFallbackQueue = this.memoryFallbackQueue.filter((r) => r.id !== row.id);
+  }
+
+  public markFailed(row: OutboxRow, error: string): void {
+    const nextRetry = row.retry_count + 1;
+    if (nextRetry >= 10) {
+      this.moveToDlq(row, `Exhausted retries (${nextRetry}): ${error}`);
+      return;
+    }
+
     if (this.db) {
       try {
         const stmt = this.db.prepare(`
-          UPDATE outbox_messages 
-          SET status = CASE WHEN retry_count >= 10 THEN 'FAILED' ELSE 'PENDING' END,
-              retry_count = retry_count + 1,
+          UPDATE outbox_messages
+          SET status = 'PENDING',
+              retry_count = ?,
               error_message = ?
           WHERE id = ?
         `);
-        stmt.run(error, id);
-      } catch (err: any) {
-        console.error(`❌ [OUTBOX] markFailed failed:`, err.message);
+        stmt.run(nextRetry, error.slice(0, 500), row.id);
+      } catch (err: unknown) {
+        console.error('[OUTBOX] markFailed failed:', err instanceof Error ? err.message : err);
       }
-    } else {
-      const item = this.memoryFallbackQueue.find(r => r.id === id);
-      if (item) {
-        item.retry_count++;
-        item.error_message = error;
-        if (item.retry_count >= 10) item.status = 'FAILED';
-      }
+      return;
+    }
+
+    const item = this.memoryFallbackQueue.find((r) => r.id === row.id);
+    if (item) {
+      item.retry_count = nextRetry;
+      item.error_message = error;
     }
   }
 
   public getStats(): OutboxStats {
     if (this.db) {
       try {
-        const row = this.db.prepare(`
-          SELECT 
-            SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) as pendingCount,
-            SUM(CASE WHEN status = 'SENT' THEN 1 ELSE 0 END) as sentCount,
-            SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) as failedCount,
-            COUNT(*) as totalCount
-          FROM outbox_messages
-        `).get() as any;
+        const row = this.db
+          .prepare(`
+            SELECT
+              SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) as pendingCount,
+              SUM(CASE WHEN status = 'SENT' THEN 1 ELSE 0 END) as sentCount,
+              SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) as failedCount,
+              COUNT(*) as totalCount
+            FROM outbox_messages
+          `)
+          .get() as Record<string, unknown> | undefined;
+
+        const dlqRow = this.db.prepare(`SELECT COUNT(*) as dlqCount FROM outbox_dlq`).get() as
+          | Record<string, unknown>
+          | undefined;
 
         return {
           pendingCount: Number(row?.pendingCount || 0),
           sentCount: Number(row?.sentCount || 0),
           failedCount: Number(row?.failedCount || 0),
+          dlqCount: Number(dlqRow?.dlqCount || 0),
           totalCount: Number(row?.totalCount || 0),
           dbPath: this.dbPath,
-          walEnabled: true
+          walEnabled: true,
+          integrityOk: this.integrityOk,
         };
       } catch {
         return {
           pendingCount: 0,
           sentCount: 0,
           failedCount: 0,
+          dlqCount: 0,
           totalCount: 0,
           dbPath: this.dbPath,
-          walEnabled: true
+          walEnabled: true,
+          integrityOk: this.integrityOk,
         };
       }
-    } else {
-      return {
-        pendingCount: this.memoryFallbackQueue.filter(r => r.status === 'PENDING').length,
-        sentCount: 0,
-        failedCount: this.memoryFallbackQueue.filter(r => r.status === 'FAILED').length,
-        totalCount: this.memoryFallbackQueue.length,
-        dbPath: 'memory://fallback',
-        walEnabled: false
-      };
     }
+
+    return {
+      pendingCount: this.memoryFallbackQueue.filter((r) => r.status === 'PENDING').length,
+      sentCount: 0,
+      failedCount: this.memoryFallbackQueue.filter((r) => r.status === 'FAILED').length,
+      dlqCount: this.memoryDlq.length,
+      totalCount: this.memoryFallbackQueue.length,
+      dbPath: 'memory://fallback',
+      walEnabled: false,
+      integrityOk: true,
+    };
   }
 
   public close(): void {
     if (this.db) {
       try {
         this.db.close();
-        console.log(`📦 [OUTBOX] Database connection closed cleanly.`);
-      } catch (err: any) {
-        console.error(`❌ [OUTBOX] Error closing database:`, err.message);
+      } catch (err: unknown) {
+        console.error('[OUTBOX] Close error:', err instanceof Error ? err.message : err);
       }
     }
   }
