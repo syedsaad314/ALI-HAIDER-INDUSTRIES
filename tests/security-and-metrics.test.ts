@@ -10,6 +10,7 @@ import { clearLegacyReplayCache, createBatchHandler } from '@/lib/ingest';
 import { sanitizeCsvCell, formatShiftReportCsv, type ShiftReportPayload } from '@/lib/shiftReport';
 import { GET as getHealth } from '@/app/api/health/route';
 import { GET as getShiftReport } from '@/app/api/reports/shift/route';
+import { GET as getIngestBatch } from '@/app/api/ingest/v1/batch/route';
 import { POST as postCronReport } from '@/app/api/cron/shift-report/route';
 import { POST as postWeaver, GET as getWeavers } from '@/app/api/operator/weavers/route';
 
@@ -224,7 +225,7 @@ describe('Zero-Mock KPI Math, Classifier, Security & Replay Defense', () => {
     );
     expect(wPost.status).toBe(200);
 
-    const wGet = await getWeavers();
+    const wGet = await getWeavers(new NextRequest('http://localhost/api/operator/weavers'));
     expect((await wGet.json()).assignments.length).toBe(1);
 
     const csvRes = await getShiftReport(new NextRequest('http://localhost/api/reports/shift?format=csv'));
@@ -232,6 +233,26 @@ describe('Zero-Mock KPI Math, Classifier, Security & Replay Defense', () => {
     expect(csvRes.headers.get('content-type')).toContain('text/csv');
     const csvBody = await csvRes.text();
     expect(csvBody).toContain('PIC-279327');
+
+    // Enforce auth on GET endpoints when OPERATOR_API_KEY is configured (or production non-offline)
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('OFFLINE_MODE', 'false');
+    vi.stubEnv('OPERATOR_API_KEY', 'op-secret-key-999');
+
+    expect((await getShiftReport(new NextRequest('http://localhost/api/reports/shift'))).status).toBe(401);
+    expect((await getWeavers(new NextRequest('http://localhost/api/operator/weavers'))).status).toBe(401);
+    expect((await getIngestBatch(new NextRequest('http://localhost/api/ingest/v1/batch'))).status).toBe(401);
+
+    const opHeaders = { 'x-operator-key': 'op-secret-key-999' };
+    expect(
+      (await getShiftReport(new NextRequest('http://localhost/api/reports/shift', { headers: opHeaders }))).status,
+    ).toBe(200);
+    expect(
+      (await getWeavers(new NextRequest('http://localhost/api/operator/weavers', { headers: opHeaders }))).status,
+    ).toBe(200);
+    expect(
+      (await getIngestBatch(new NextRequest('http://localhost/api/ingest/v1/batch', { headers: opHeaders }))).status,
+    ).toBe(200);
 
     // Cron auth gate
     const badCron = await postCronReport(

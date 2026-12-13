@@ -432,6 +432,9 @@ static void checkForOtaUpdate() {
 
   HTTPClient http;
   if (!http.begin(OTA_MANIFEST_URL)) return;
+  if (strlen(INGEST_API_KEY) > 0) {
+    http.addHeader("x-weavesync-key", INGEST_API_KEY);
+  }
   http.setTimeout(3000);
   int code = http.GET();
   if (code != 200) {
@@ -458,6 +461,9 @@ static void checkForOtaUpdate() {
 
   HTTPClient binHttp;
   if (!binHttp.begin(remoteUrl)) return;
+  if (strlen(INGEST_API_KEY) > 0) {
+    binHttp.addHeader("x-weavesync-key", INGEST_API_KEY);
+  }
   binHttp.setTimeout(15000);
   int binCode = binHttp.GET();
   if (binCode != 200) {

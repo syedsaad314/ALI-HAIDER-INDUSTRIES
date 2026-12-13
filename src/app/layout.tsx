@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import { TelemetryProvider } from "@/contexts/TelemetryContext";
 import { Header } from "@/components/Header";
+import { AuthGate } from "@/components/AuthGate";
 import { Toaster } from "react-hot-toast";
 
 export const viewport: Viewport = {
@@ -55,28 +56,30 @@ export default function RootLayout({
         >
           Skip to main content
         </a>
-        <TelemetryProvider>
-          <div className="min-h-screen flex flex-col bg-[#e8ebf0]">
-            <Header />
-            <main id="main-content" className="flex-1 flex flex-col overflow-hidden">
-              <Toaster
-                position="top-right"
-                reverseOrder={false}
-                toastOptions={{
-                  duration: 3500,
-                  style: {
-                    fontSize: '12px',
-                    fontWeight: 600,
-                    borderRadius: '10px',
-                    background: '#1e293b',
-                    color: '#f8fafc',
-                  },
-                }}
-              />
-              {children}
-            </main>
-          </div>
-        </TelemetryProvider>
+        <AuthGate>
+          <TelemetryProvider>
+            <div className="min-h-screen flex flex-col bg-[#e8ebf0]">
+              <Header />
+              <main id="main-content" className="flex-1 flex flex-col overflow-hidden">
+                <Toaster
+                  position="top-right"
+                  reverseOrder={false}
+                  toastOptions={{
+                    duration: 3500,
+                    style: {
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      borderRadius: '10px',
+                      background: '#1e293b',
+                      color: '#f8fafc',
+                    },
+                  }}
+                />
+                {children}
+              </main>
+            </div>
+          </TelemetryProvider>
+        </AuthGate>
       </body>
     </html>
   );

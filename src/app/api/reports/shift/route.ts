@@ -4,7 +4,7 @@ import {
   generateShiftReport,
   renderShiftReportHtml,
 } from '@/lib/shiftReport';
-import { checkOperatorRateLimit } from '@/lib/operatorAuth';
+import { authorizeOperatorRequest, checkOperatorRateLimit } from '@/lib/operatorAuth';
 
 export const dynamic = 'force-dynamic';
 
@@ -13,6 +13,14 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       { success: false, error: 'Rate limit exceeded' },
       { status: 429, headers: { 'Retry-After': '60' } },
+    );
+  }
+
+  const auth = await authorizeOperatorRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json(
+      { success: false, error: auth.error },
+      { status: auth.status, headers: { 'Cache-Control': 'no-store' } },
     );
   }
 

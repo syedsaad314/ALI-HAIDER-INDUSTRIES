@@ -1,0 +1,9 @@
+# Mosquitto Topic ACL (Least Privilege)
+# Edge Gateway service: full access to factory telemetry topics
+user gateway
+topic readwrite ahi/#
+
+# Loom sensor nodes (WT32-ETH01): publish telemetry & health only
+user loom
+topic write ahi/looms/+/telemetry
+topic write ahi/looms/+/health

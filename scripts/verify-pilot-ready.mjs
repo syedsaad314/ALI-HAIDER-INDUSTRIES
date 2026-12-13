@@ -8,6 +8,7 @@
 const BASE_URL = (process.env.TEST_BASE_URL || 'http://127.0.0.1:3000').replace(/\/$/, '');
 const INGEST_KEY = process.env.INGEST_API_KEY || process.env.LEGACY_INGEST_KEY || '';
 const ADMIN_KEY = process.env.ADMIN_API_KEY || '';
+const OPERATOR_KEY = process.env.OPERATOR_API_KEY || '';
 
 if (!INGEST_KEY) {
   console.error('Set INGEST_API_KEY (or LEGACY_INGEST_KEY) before running verify-pilot.');
@@ -21,6 +22,11 @@ if (!ADMIN_KEY) {
 const AUTH_HEADERS = {
   'Content-Type': 'application/json',
   'x-weavesync-key': INGEST_KEY,
+};
+
+const OPERATOR_HEADERS = {
+  'Content-Type': 'application/json',
+  ...(OPERATOR_KEY ? { 'x-operator-key': OPERATOR_KEY } : {}),
 };
 
 async function runStep(name, fn) {
@@ -165,14 +171,14 @@ async function verifySuite() {
     await runStep('Step 7: Operator stop declaration validates reason codes cleanly', async () => {
       const bad = await fetch(`${BASE_URL}/api/operator/declare-stop`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: OPERATOR_HEADERS,
         body: JSON.stringify({ machineId: expectedAutoId, reasonCode: 'INVALID' }),
       });
       if (bad.status !== 400) throw new Error(`Expected 400 for invalid code, got ${bad.status}`);
 
       const ok = await fetch(`${BASE_URL}/api/operator/declare-stop`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: OPERATOR_HEADERS,
         body: JSON.stringify({
           machineId: expectedAutoId,
           reasonCode: 'KNT',
@@ -189,7 +195,7 @@ async function verifySuite() {
     await runStep('Step 8: Configure loom as OmniPlus 800 persists cleanly', async () => {
       const cfg = await fetch(`${BASE_URL}/api/operator/configure-loom`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: OPERATOR_HEADERS,
         body: JSON.stringify({
           machineId: expectedAutoId,
           family: 'OmniPlus 800',
@@ -211,7 +217,9 @@ async function verifySuite() {
   // Step 9: Shift report CSV export returns 200 with sanitized CSV
   if (
     await runStep('Step 9: GET /api/reports/shift?format=csv returns 200 with sanitized cells', async () => {
-      const res = await fetch(`${BASE_URL}/api/reports/shift?format=csv`);
+      const res = await fetch(`${BASE_URL}/api/reports/shift?format=csv`, {
+        headers: OPERATOR_KEY ? { 'x-operator-key': OPERATOR_KEY } : {},
+      });
       if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
       const ctype = res.headers.get('content-type') || '';
       if (!ctype.includes('text/csv')) throw new Error(`Expected text/csv, got ${ctype}`);

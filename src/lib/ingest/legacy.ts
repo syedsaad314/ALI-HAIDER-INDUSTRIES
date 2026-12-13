@@ -177,15 +177,45 @@ async function syncFrameToSupabase(params: {
   if (!supabase) return;
 
   try {
-    // Check replay table first in Supabase when multi-instance serverless runs
-    const { data: dupCheck } = await supabase
+    const { error: rpcErr } = await supabase.rpc('ingest_legacy_frame', {
+      p_msg_id: params.msgId,
+      p_device_id: params.deviceId,
+      p_machine_id: params.machineId,
+      p_family: params.family || 'Unassigned Model',
+      p_ip_address: params.ipAddress ?? null,
+      p_firmware_version: params.firmwareVersion ?? null,
+      p_boot_id: params.bootId ?? null,
+      p_seq: params.seq ?? null,
+      p_state: params.live.state,
+      p_stop_category: params.live.stop_category ?? null,
+      p_since: params.live.since,
+      p_rpm: params.live.rpm,
+      p_total_picks: params.live.total_picks,
+      p_meters_woven: params.live.meters_woven,
+      p_raw_pins: params.live.raw_pins ?? {},
+      p_last_ts: params.live.last_ts,
+      p_updated_at: params.live.updated_at,
+    });
+
+    if (!rpcErr) return;
+
+    if (rpcErr.code !== 'PGRST202') {
+      console.error('[ingest/legacy] ingest_legacy_frame RPC failed:', rpcErr.code, rpcErr.message);
+      return;
+    }
+
+    // Fallback when 009 migration has not been applied yet: inspect every Supabase { error } explicitly
+    const { data: dupCheck, error: dupErr } = await supabase
       .from('ingested_messages')
       .select('msg_id')
       .eq('msg_id', params.msgId)
       .maybeSingle();
+    if (dupErr) {
+      console.error('[ingest/legacy] Replay lookup failed:', dupErr.code, dupErr.message);
+    }
     if (dupCheck) return;
 
-    await supabase.from('looms').upsert(
+    const { error: loomErr } = await supabase.from('looms').upsert(
       {
         machine_id: params.machineId,
         device_id: params.deviceId,
@@ -198,8 +228,12 @@ async function syncFrameToSupabase(params: {
       },
       { onConflict: 'machine_id' },
     );
+    if (loomErr) {
+      console.error('[ingest/legacy] looms upsert failed:', loomErr.code, loomErr.message);
+      return;
+    }
 
-    await supabase.from('loom_live_state').upsert(
+    const { error: liveErr } = await supabase.from('loom_live_state').upsert(
       {
         machine_id: params.machineId,
         device_id: params.deviceId,
@@ -216,16 +250,26 @@ async function syncFrameToSupabase(params: {
       },
       { onConflict: 'machine_id' },
     );
+    if (liveErr) {
+      console.error('[ingest/legacy] loom_live_state upsert failed:', liveErr.code, liveErr.message);
+      return;
+    }
 
-    await supabase.from('ingested_messages').insert({
+    const { error: msgErr } = await supabase.from('ingested_messages').insert({
       msg_id: params.msgId,
       device_id: params.deviceId,
       machine_id: params.machineId,
       boot_id: params.bootId ?? null,
       seq: params.seq ?? null,
     });
-  } catch {
-    // Never block Local LAN ingestion if cloud sync times out or schema lags
+    if (msgErr && msgErr.code !== '23505') {
+      console.error('[ingest/legacy] ingested_messages insert failed:', msgErr.code, msgErr.message);
+    }
+  } catch (err: unknown) {
+    console.error(
+      '[ingest/legacy] Cloud telemetry sync failed (LAN store unaffected):',
+      err instanceof Error ? err.message : String(err),
+    );
   }
 }
 

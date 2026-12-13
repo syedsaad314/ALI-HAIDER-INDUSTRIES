@@ -1,5 +1,5 @@
 "use client";
-import React, { useMemo } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   BarChart,
   Bar,
@@ -10,10 +10,43 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 import { useTelemetry } from '../contexts/TelemetryContext';
+import { isSupabaseEnabled, supabase } from '@/lib/supabase';
+import toast from 'react-hot-toast';
 import { Download, Printer, Radio } from 'lucide-react';
 
 export const AnalyticsDashboard: React.FC = () => {
   const { looms, shiftKpis, systemStatus } = useTelemetry();
+  const [exportingCsv, setExportingCsv] = useState(false);
+
+  const handleExportCsv = useCallback(async () => {
+    setExportingCsv(true);
+    try {
+      const headers: Record<string, string> = {};
+      if (isSupabaseEnabled && supabase) {
+        const { data } = await supabase.auth.getSession();
+        if (data.session?.access_token) {
+          headers.Authorization = `Bearer ${data.session.access_token}`;
+        }
+      }
+      const res = await fetch('/api/reports/shift?format=csv', { headers });
+      if (!res.ok) {
+        throw new Error(res.status === 401 ? 'Sign in required to export shift CSV' : 'Shift export failed');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `weavesync-shift-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : 'Unable to export shift CSV');
+    } finally {
+      setExportingCsv(false);
+    }
+  }, []);
 
   const totalLooms = shiftKpis.totalLoomsCount;
   const hasConnectedLooms = totalLooms > 0;
@@ -111,14 +144,15 @@ export const AnalyticsDashboard: React.FC = () => {
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
             <span className="font-mono text-slate-900 font-semibold">{shiftKpis.shift.name}</span>
           </div>
-          <a
-            href="/api/reports/shift?format=csv"
-            download
-            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-800 shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          <button
+            type="button"
+            disabled={exportingCsv}
+            onClick={() => void handleExportCsv()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-800 shadow-xs transition-colors cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <Download size={14} />
-            <span>Export CSV</span>
-          </a>
+            <span>{exportingCsv ? 'Exporting...' : 'Export CSV'}</span>
+          </button>
           <button
             type="button"
             onClick={() => window.print()}

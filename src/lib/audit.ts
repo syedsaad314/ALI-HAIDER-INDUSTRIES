@@ -28,7 +28,7 @@ export async function logOperatorAudit(params: {
   if (!supabase) return;
 
   try {
-    await supabase.from('audit_logs').insert({
+    const { error } = await supabase.from('audit_logs').insert({
       actor: params.actor,
       action: params.action,
       target_table: params.targetTable,
@@ -37,8 +37,11 @@ export async function logOperatorAudit(params: {
       before_state: params.beforeState,
       after_state: params.afterState,
     });
-  } catch {
-    // Non-fatal in offline LAN mode or if 008 migration is pending
+    if (error) {
+      console.error('[audit] Failed to persist audit log:', error.code, error.message);
+    }
+  } catch (err: unknown) {
+    console.error('[audit] Unexpected audit persistence failure:', err instanceof Error ? err.message : String(err));
   }
 }
 

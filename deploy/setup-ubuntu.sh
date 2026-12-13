@@ -120,10 +120,22 @@ chown -R 1883:1883 "$SCRIPT_DIR/mosquitto/log"
 chmod -R 775 "$SCRIPT_DIR/mosquitto/data"
 chmod -R 775 "$SCRIPT_DIR/mosquitto/log"
 
-# Verify mosquitto.conf exists
+# Verify mosquitto.conf and provision password file if absent
 if [ ! -f "$SCRIPT_DIR/mosquitto/mosquitto.conf" ]; then
     echo -e "${RED}[ERROR] mosquitto.conf missing in $SCRIPT_DIR/mosquitto/${NC}"
     exit 1
+fi
+
+PASSWD_FILE="$SCRIPT_DIR/mosquitto/passwd"
+if [ ! -f "$PASSWD_FILE" ]; then
+    GW_PASS="${MQTT_GATEWAY_PASSWORD:-$(openssl rand -hex 16)}"
+    LOOM_PASS="${MQTT_LOOM_PASSWORD:-$(openssl rand -hex 16)}"
+    touch "$PASSWD_FILE"
+    docker run --rm -v "$SCRIPT_DIR/mosquitto:/mosquitto/config" eclipse-mosquitto:2 \
+        sh -c "mosquitto_passwd -b /mosquitto/config/passwd gateway '$GW_PASS' && mosquitto_passwd -b /mosquitto/config/passwd loom '$LOOM_PASS'"
+    chown 1883:1883 "$PASSWD_FILE"
+    chmod 640 "$PASSWD_FILE"
+    echo -e "${GREEN}[OK] Provisioned Mosquitto credentials at $PASSWD_FILE (store passwords in .env).${NC}"
 fi
 
 # ------------------------------------------------------------------------------

@@ -39,6 +39,33 @@ describe('operator routes (/api/operator/*)', () => {
     expect(r3.status).toBe(400);
   });
 
+  it('rejects unknown extra fields on declare-stop (.strict()) with 400', async () => {
+    const res = await declareStop(
+      mkReq('http://localhost/api/operator/declare-stop', {
+        machineId: 'PIC-1',
+        reasonCode: 'KNT',
+        injectedExtra: true,
+      }),
+    );
+    expect(res.status).toBe(400);
+  });
+
+  it('fails closed (401) in production when OPERATOR_API_KEY is unset and OFFLINE_MODE is false', async () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('OFFLINE_MODE', 'false');
+    vi.stubEnv('OPERATOR_API_KEY', '');
+
+    const r1 = await declareStop(
+      mkReq('http://localhost/api/operator/declare-stop', { machineId: 'PIC-1', reasonCode: 'KNT' }),
+    );
+    expect(r1.status).toBe(401);
+
+    const r2 = await configureLoom(
+      mkReq('http://localhost/api/operator/configure-loom', { machineId: 'PIC-1', setRpm: 750 }),
+    );
+    expect(r2.status).toBe(401);
+  });
+
   it('blocks cross-site CSRF POSTs with 403', async () => {
     const r = await declareStop(
       mkReq(

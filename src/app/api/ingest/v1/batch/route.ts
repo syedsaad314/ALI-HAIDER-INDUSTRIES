@@ -5,10 +5,11 @@
 //       The legacy x-weavesync-key path is available ONLY when LEGACY_INGEST_KEY is set.
 // GET:  local LAN store snapshot (unchanged behaviour).
 // DELETE: clears local/test looms; requires the x-admin-key header to equal ADMIN_API_KEY.
-import type { NextRequest } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
 import { getServiceSupabase } from '@/lib/supabase-admin';
 import { clearAllLooms, clearTestLoom, getLocalStoreSnapshot } from '@/lib/localStore';
 import { createBatchHandler, createSupabaseIngestStore, safeEqual } from '@/lib/ingest';
+import { authorizeOperatorRequest, checkOperatorRateLimit } from '@/lib/operatorAuth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -24,7 +25,22 @@ export async function POST(req: NextRequest) {
   return handleBatch(req);
 }
 
-export async function GET() {
+export async function GET(req?: NextRequest) {
+  if (!checkOperatorRateLimit(req)) {
+    return NextResponse.json(
+      { success: false, error: 'Rate limit exceeded' },
+      { status: 429, headers: { 'Retry-After': '60' } },
+    );
+  }
+
+  const auth = await authorizeOperatorRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json(
+      { success: false, error: auth.error },
+      { status: auth.status, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
   const snapshot = getLocalStoreSnapshot();
   const liveLooms: Record<string, unknown> = {};
   for (const item of snapshot.looms) {

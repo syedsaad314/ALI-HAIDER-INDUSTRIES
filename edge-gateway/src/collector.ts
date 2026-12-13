@@ -79,6 +79,18 @@ export class TelemetryCollector {
     return false;
   }
 
+  private verifyIngestKey(req: http.IncomingMessage): boolean {
+    const expectedKey = process.env.INGEST_API_KEY || process.env.LEGACY_INGEST_KEY;
+    if (!expectedKey) return true;
+    const provided = req.headers['x-weavesync-key'];
+    const pStr = Array.isArray(provided) ? provided[0] : provided;
+    return Boolean(
+      pStr &&
+        pStr.length === expectedKey.length &&
+        crypto.timingSafeEqual(Buffer.from(pStr), Buffer.from(expectedKey)),
+    );
+  }
+
   private startHttpServer(): void {
     this.server = http.createServer((req, res) => {
       const reqUrl = req.url || '/';
@@ -107,24 +119,22 @@ export class TelemetryCollector {
         return;
       }
 
-      if (req.method === 'GET' && this.serveFirmwareFile(reqUrl, res)) {
-        return;
+      if (req.method === 'GET' && (reqUrl === '/firmware/manifest.json' || reqUrl === '/firmware/latest.bin')) {
+        if (!this.verifyIngestKey(req)) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: 'Unauthorized' }));
+          return;
+        }
+        if (this.serveFirmwareFile(reqUrl, res)) {
+          return;
+        }
       }
 
       if (req.method === 'POST' && (reqUrl === '/api/ingest/v1/batch' || reqUrl === '/')) {
-        const expectedKey = process.env.INGEST_API_KEY || process.env.LEGACY_INGEST_KEY;
-        if (expectedKey) {
-          const provided = req.headers['x-weavesync-key'];
-          const pStr = Array.isArray(provided) ? provided[0] : provided;
-          if (
-            !pStr ||
-            pStr.length !== expectedKey.length ||
-            !crypto.timingSafeEqual(Buffer.from(pStr), Buffer.from(expectedKey))
-          ) {
-            res.writeHead(401, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ success: false, error: 'Unauthorized' }));
-            return;
-          }
+        if (!this.verifyIngestKey(req)) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: 'Unauthorized' }));
+          return;
         }
 
         let body = '';

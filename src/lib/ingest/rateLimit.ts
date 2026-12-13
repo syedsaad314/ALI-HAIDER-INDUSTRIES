@@ -37,3 +37,45 @@ export function createRateLimiter(opts: {
 }
 
 export const DEVICE_RATE_LIMIT_PER_MIN = 120;
+
+/**
+ * Optional distributed sliding-window rate check backed by Upstash Redis REST.
+ * Returns `null` when Upstash env vars are not set or unreachable so callers
+ * cleanly fall back to the local in-memory limiter.
+ */
+export async function checkDistributedRateLimit(
+  key: string,
+  limit: number,
+  windowSec: number,
+): Promise<boolean | null> {
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) return null;
+
+  try {
+    const bucket = Math.floor(Date.now() / (windowSec * 1000));
+    const redisKey = `rl:${key}:${bucket}`;
+    const endpoint = `${url.replace(/\/$/, '')}/pipeline`;
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify([
+        ['INCR', redisKey],
+        ['EXPIRE', redisKey, String(windowSec), 'NX'],
+      ]),
+      signal: AbortSignal.timeout(1500),
+    });
+
+    if (!res.ok) return null;
+    const data = (await res.json()) as Array<{ result?: number }>;
+    const count = Number(data?.[0]?.result);
+    if (!Number.isFinite(count)) return null;
+    return count <= limit;
+  } catch {
+    return null;
+  }
+}

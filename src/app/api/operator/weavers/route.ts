@@ -24,7 +24,22 @@ const AssignWeaverSchema = z
   })
   .strict();
 
-export async function GET() {
+export async function GET(req?: NextRequest) {
+  if (!checkOperatorRateLimit(req)) {
+    return NextResponse.json(
+      { success: false, error: 'Rate limit exceeded' },
+      { status: 429, headers: { 'Retry-After': '60' } },
+    );
+  }
+
+  const auth = await authorizeOperatorRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json(
+      { success: false, error: auth.error },
+      { status: auth.status, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
   const local = getWeaverState();
   const supabase = getServiceSupabase();
 

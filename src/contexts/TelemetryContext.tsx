@@ -608,6 +608,17 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [fetchSupabaseLooms, pollLocalState]);
 
   // Operational Action: Declare / Log Stop Reason
+  const getOperatorAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (isSupabaseEnabled && supabase) {
+      const { data } = await supabase.auth.getSession();
+      if (data.session?.access_token) {
+        headers.Authorization = `Bearer ${data.session.access_token}`;
+      }
+    }
+    return headers;
+  }, []);
+
   const assignLongStopReason = useCallback(
     async (
       machineId: string,
@@ -619,7 +630,7 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const res = await fetch('/api/operator/declare-stop', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: await getOperatorAuthHeaders(),
           body: JSON.stringify({
             machineId,
             stopId,
@@ -643,7 +654,7 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
     },
-    [refreshTelemetry],
+    [getOperatorAuthHeaders, refreshTelemetry],
   );
 
   // Operational Action: Configure / Label Connected Loom
@@ -662,7 +673,7 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const res = await fetch('/api/operator/configure-loom', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: await getOperatorAuthHeaders(),
           body: JSON.stringify({ machineId, ...updates }),
         });
 
@@ -680,7 +691,7 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
     },
-    [refreshTelemetry],
+    [getOperatorAuthHeaders, refreshTelemetry],
   );
 
   // Dynamic Shift KPIs derived strictly from connected machines

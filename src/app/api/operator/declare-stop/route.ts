@@ -11,14 +11,16 @@ import {
 import { logOperatorAudit, sanitizeApiError } from '@/lib/audit';
 import { OperatorReasonCode, OPERATOR_REASON_LABELS } from '@/types';
 
-const DeclareStopSchema = z.object({
-  machineId: z.string().trim().min(1).max(64),
-  stopId: z.string().trim().max(128).nullable().optional(),
-  reasonCode: z.enum(['ART', 'KNT', 'ELE', 'MEC', 'BST', 'DOF', 'OLS']),
-  notes: z.string().trim().max(500).optional(),
-  operatorName: z.string().trim().min(1).max(64).optional(),
-  declaredBy: z.string().trim().min(1).max(64).optional(),
-});
+const DeclareStopSchema = z
+  .object({
+    machineId: z.string().trim().min(1).max(64),
+    stopId: z.string().trim().max(128).nullable().optional(),
+    reasonCode: z.enum(['ART', 'KNT', 'ELE', 'MEC', 'BST', 'DOF', 'OLS']),
+    notes: z.string().trim().max(500).optional(),
+    operatorName: z.string().trim().min(1).max(64).optional(),
+    declaredBy: z.string().trim().min(1).max(64).optional(),
+  })
+  .strict();
 
 export async function POST(req: NextRequest) {
   if (!checkOperatorRateLimit(req)) {
