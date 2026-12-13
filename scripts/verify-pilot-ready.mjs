@@ -1,20 +1,26 @@
 /**
  * ==============================================================================
- * WEAVESYNC SCADA - 5-STEP PILOT VERIFICATION TEST SUITE
+ * WEAVESYNC SCADA - 10-STEP END-TO-END PILOT VERIFICATION SUITE
  * Client: Ali Haider Industries (SITE Area, Karachi)
- * Target: Next.js Ingest Bridge & Telemetry Architecture
  * ==============================================================================
  */
 
-const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:3000';
-const INGEST_KEY = process.env.LEGACY_INGEST_KEY || process.env.INGEST_API_KEY || '';
+const BASE_URL = (process.env.TEST_BASE_URL || 'http://127.0.0.1:3000').replace(/\/$/, '');
+const INGEST_KEY = process.env.INGEST_API_KEY || process.env.LEGACY_INGEST_KEY || '';
+const ADMIN_KEY = process.env.ADMIN_API_KEY || '';
+
 if (!INGEST_KEY) {
-  console.error('Set LEGACY_INGEST_KEY (legacy x-weavesync-key) before running this script.');
+  console.error('Set INGEST_API_KEY (or LEGACY_INGEST_KEY) before running verify-pilot.');
   process.exit(1);
 }
+if (!ADMIN_KEY) {
+  console.error('Set ADMIN_API_KEY before running verify-pilot (required for Step 10 cleanup).');
+  process.exit(1);
+}
+
 const AUTH_HEADERS = {
   'Content-Type': 'application/json',
-  'x-weavesync-key': INGEST_KEY
+  'x-weavesync-key': INGEST_KEY,
 };
 
 async function runStep(name, fn) {
@@ -32,146 +38,212 @@ async function runStep(name, fn) {
 
 async function verifySuite() {
   console.log('==============================================================================');
-  console.log('  WEAVESYNC SCADA - AUTOMATED PILOT VERIFICATION SUITE');
-  console.log(`  Target Ingestion URL: ${BASE_URL}`);
+  console.log('  WEAVESYNC SCADA - 10-STEP PILOT VERIFICATION SUITE');
+  console.log(`  Target URL: ${BASE_URL}`);
   console.log('==============================================================================\n');
 
   let passed = 0;
-  let total = 5;
+  const total = 10;
+  const testMac = 'A4:CF:12:98:76:54';
+  const expectedAutoId = 'Loom-Auto-7654';
+  const testMsgId = `a4cf12987654-1-${Date.now()}`;
 
-  // STEP 1: Ingest Health Check (GET)
-  const step1 = await runStep('Step 1: Ingestion API Health Check (GET /api/ingest/v1/batch)', async () => {
-    const res = await fetch(`${BASE_URL}/api/ingest/v1/batch`);
-    if (!res.ok) throw new Error(`HTTP status ${res.status}`);
-    const data = await res.json();
-    if (data.status !== 'ONLINE') throw new Error(`Expected status ONLINE, received: ${data.status}`);
-    if (data.gatewayId !== 'AHI-GW-01') throw new Error(`Invalid gatewayId: ${data.gatewayId}`);
+  // Clean slate pre-check
+  await fetch(`${BASE_URL}/api/ingest/v1/batch?all=true`, {
+    method: 'DELETE',
+    headers: { 'x-admin-key': ADMIN_KEY },
   });
-  if (step1) passed++;
 
-  // STEP 2: Live WT32-ETH01 Raw Frame Ingestion (POST)
-  const step2 = await runStep('Step 2: WT32-ETH01 Raw Frame with rawPinHistory (POST /api/ingest/v1/batch)', async () => {
-    const payload = {
-      machineId: 'PIC-427708',
-      gatewayId: 'AHI-GW-01',
-      pins: { piStrt: 1, piPp: 1, piWd: 0, piFd: 0, piLd: 0 },
-      rpm: 874,
-      picksDelta: 14,
-      rawPinHistory: [
-        { pin: 'PI_PP', level: 1, offsetMsFromStop: -180 },
-        { pin: 'PI_STRT', level: 1, offsetMsFromStop: 0 }
-      ]
-    };
+  // Step 1: GET /api/health
+  if (
+    await runStep('Step 1: GET /api/health returns 200 OK', async () => {
+      const res = await fetch(`${BASE_URL}/api/health`);
+      if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+      const json = await res.json();
+      if (json.status !== 'ok') throw new Error(`Unexpected health payload: ${JSON.stringify(json)}`);
+    })
+  ) passed++;
 
-    const res = await fetch(`${BASE_URL}/api/ingest/v1/batch`, {
-      method: 'POST',
-      headers: AUTH_HEADERS,
-      body: JSON.stringify(payload)
-    });
-    if (!res.ok) throw new Error(`HTTP status ${res.status}`);
-    const data = await res.json();
-    if (!data.success) throw new Error(`Payload failed: ${JSON.stringify(data)}`);
-    if (data.processed < 1) throw new Error(`Zero records processed: ${JSON.stringify(data)}`);
-  });
-  if (step2) passed++;
+  // Step 2: GET /api/live/state starts with 0 looms
+  if (
+    await runStep('Step 2: GET /api/live/state starts with 0 looms', async () => {
+      const res = await fetch(`${BASE_URL}/api/live/state`);
+      if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+      const json = await res.json();
+      if (json.totalLooms !== 0) throw new Error(`Expected 0 looms, got ${json.totalLooms}`);
+    })
+  ) passed++;
 
-  // STEP 3: Stop Classifier Verification (WARP & FILLING Stops)
-  const step3 = await runStep('Step 3: Stop Classifier Hierarchy Verification (FILLING & WARP)', async () => {
-    // 3a. Warp Stop (piWd=1, piStrt=0)
-    const warpPayload = {
-      machineId: 'PIC-427708',
-      pins: { piStrt: 0, piPp: 0, piWd: 1, piFd: 0, piLd: 0 },
-      rpm: 0
-    };
-    const warpRes = await fetch(`${BASE_URL}/api/ingest/v1/batch`, {
-      method: 'POST',
-      headers: AUTH_HEADERS,
-      body: JSON.stringify(warpPayload)
-    });
-    if (!warpRes.ok) throw new Error(`Warp stop ingest HTTP ${warpRes.status}`);
+  // Step 3: Unauthenticated POST returns 401
+  if (
+    await runStep('Step 3: Unauthenticated POST to /api/ingest/v1/batch returns 401', async () => {
+      const res = await fetch(`${BASE_URL}/api/ingest/v1/batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: testMac, pins: { piStrt: 1 } }),
+      });
+      if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    })
+  ) passed++;
 
-    // Verify state reflects WARP
-    const stateCheck1 = await fetch(`${BASE_URL}/api/ingest/v1/batch`);
-    const data1 = await stateCheck1.json();
-    const loomWarp = data1.liveLooms?.['PIC-427708'];
-    if (!loomWarp || loomWarp.stop_category !== 'WARP') {
-      throw new Error(`Expected WARP stop_category, got: ${loomWarp?.stop_category}`);
-    }
+  // Step 4: Malformed POST returns 400
+  if (
+    await runStep('Step 4: Malformed POST returns 400', async () => {
+      const res = await fetch(`${BASE_URL}/api/ingest/v1/batch`, {
+        method: 'POST',
+        headers: AUTH_HEADERS,
+        body: '{invalid-json',
+      });
+      if (res.status !== 400) throw new Error(`Expected 400 on bad JSON, got ${res.status}`);
 
-    // 3b. Priority: Both piFd=1 and piWd=1 -> FILLING must win
-    const fillingPriorityPayload = {
-      machineId: 'PIC-427708',
-      pins: { piStrt: 0, piPp: 0, piWd: 1, piFd: 1, piLd: 0 },
-      rpm: 0
-    };
-    const fillRes = await fetch(`${BASE_URL}/api/ingest/v1/batch`, {
-      method: 'POST',
-      headers: AUTH_HEADERS,
-      body: JSON.stringify(fillingPriorityPayload)
-    });
-    if (!fillRes.ok) throw new Error(`Filling priority HTTP ${fillRes.status}`);
+      const res2 = await fetch(`${BASE_URL}/api/ingest/v1/batch`, {
+        method: 'POST',
+        headers: AUTH_HEADERS,
+        body: JSON.stringify({ deviceId: testMac, picksDelta: -10 }),
+      });
+      if (res2.status !== 400) throw new Error(`Expected 400 on negative picks, got ${res2.status}`);
+    })
+  ) passed++;
 
-    const stateCheck2 = await fetch(`${BASE_URL}/api/ingest/v1/batch`);
-    const data2 = await stateCheck2.json();
-    const loomFill = data2.liveLooms?.['PIC-427708'];
-    if (!loomFill || loomFill.stop_category !== 'FILLING') {
-      throw new Error(`Expected FILLING priority stop_category, got: ${loomFill?.stop_category}`);
-    }
-  });
-  if (step3) passed++;
+  // Step 5: Authenticated WT32-ETH01 v1.4 payload (MAC + 6 pins + picksDelta) returns 200 & auto-registers
+  if (
+    await runStep('Step 5: Authenticated WT32-ETH01 v1.4 6-pin payload auto-registers Loom-Auto-7654', async () => {
+      const res = await fetch(`${BASE_URL}/api/ingest/v1/batch`, {
+        method: 'POST',
+        headers: AUTH_HEADERS,
+        body: JSON.stringify({
+          deviceId: testMac,
+          fw: 'v2.4.0-v1.4board',
+          bootId: 1,
+          seq: 1,
+          msgId: testMsgId,
+          rpm: 680,
+          picksDelta: 24,
+          pins: { piStrt: 1, piPp: 1, piWd: 0, piFd: 0, piLd: 0, piRes: 0 },
+          rawPinHistory: [{ pin: 'PI_PP', level: 1, offsetMsFromStop: -90 }],
+        }),
+      });
+      if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+      const json = await res.json();
+      if (!json.success || json.machineId !== expectedAutoId) {
+        throw new Error(`Expected machineId ${expectedAutoId}, got ${JSON.stringify(json)}`);
+      }
+    })
+  ) passed++;
 
-  // STEP 4: Restart Loom to RUNNING
-  const step4 = await runStep('Step 4: Machine Start Transition Verification (Run Status Active)', async () => {
-    const runPayload = {
-      machineId: 'PIC-427708',
-      pins: { piStrt: 1, piPp: 1, piWd: 0, piFd: 0, piLd: 0 },
-      rpm: 874,
-      picksDelta: 50
-    };
-    const res = await fetch(`${BASE_URL}/api/ingest/v1/batch`, {
-      method: 'POST',
-      headers: AUTH_HEADERS,
-      body: JSON.stringify(runPayload)
-    });
-    if (!res.ok) throw new Error(`HTTP status ${res.status}`);
-    const data = await (await fetch(`${BASE_URL}/api/ingest/v1/batch`)).json();
-    const loom = data.liveLooms?.['PIC-427708'];
-    if (loom?.state !== 'RUNNING') throw new Error(`Expected state RUNNING, got: ${loom?.state}`);
-  });
-  if (step4) passed++;
+  // Step 6: Replaying exact msgId returns 200 deduplicated without double-counting picks
+  if (
+    await runStep('Step 6: Replay exact msgId returns 200 deduplicated without incrementing picks', async () => {
+      const res = await fetch(`${BASE_URL}/api/ingest/v1/batch`, {
+        method: 'POST',
+        headers: AUTH_HEADERS,
+        body: JSON.stringify({
+          deviceId: testMac,
+          fw: 'v2.4.0-v1.4board',
+          bootId: 1,
+          seq: 1,
+          msgId: testMsgId,
+          rpm: 680,
+          picksDelta: 24,
+          pins: { piStrt: 1, piPp: 1, piWd: 0, piFd: 0, piLd: 0, piRes: 0 },
+        }),
+      });
+      if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+      const json = await res.json();
+      if (!json.deduplicated) throw new Error(`Expected deduplicated truthy, got ${JSON.stringify(json)}`);
 
-  // STEP 5: Operator Long-Stop Declaration
-  const step5 = await runStep('Step 5: Operator Long-Stop Declaration (POST /api/operator/declare-stop)', async () => {
-    const payload = {
-      stopId: `stp-test-${Date.now()}`,
-      machineId: 'PIC-427708',
-      loomNumber: 1,
-      startedAt: new Date(Date.now() - 360000).toISOString(),
-      durationMs: 360000,
-      reasonCode: 'KNT',
-      declaredBy: 'Akram Khan (Lead Supervisor)',
-      notes: 'Automated test suite verification declaration'
-    };
+      const snap = await (await fetch(`${BASE_URL}/api/live/state`)).json();
+      const loom = snap.looms.find((l) => l.machine_id === expectedAutoId);
+      if (!loom || loom.liveState.total_picks !== 24) {
+        throw new Error(`Expected 24 picks after replay, got ${loom?.liveState?.total_picks}`);
+      }
+    })
+  ) passed++;
 
-    const res = await fetch(`${BASE_URL}/api/operator/declare-stop`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    if (!res.ok) throw new Error(`HTTP status ${res.status}`);
-    const data = await res.json();
-    if (!data.success) throw new Error(`Declaration response failed: ${JSON.stringify(data)}`);
-  });
-  if (step5) passed++;
+  // Step 7: Operator stop declaration (valid ART-OLS = 200, invalid = 400)
+  if (
+    await runStep('Step 7: Operator stop declaration validates reason codes cleanly', async () => {
+      const bad = await fetch(`${BASE_URL}/api/operator/declare-stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ machineId: expectedAutoId, reasonCode: 'INVALID' }),
+      });
+      if (bad.status !== 400) throw new Error(`Expected 400 for invalid code, got ${bad.status}`);
+
+      const ok = await fetch(`${BASE_URL}/api/operator/declare-stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          machineId: expectedAutoId,
+          reasonCode: 'KNT',
+          operatorName: 'Floor Supervisor',
+          notes: '10-step verification check',
+        }),
+      });
+      if (ok.status !== 200) throw new Error(`Expected 200, got ${ok.status}`);
+    })
+  ) passed++;
+
+  // Step 8: Configure loom as OmniPlus 800 & verify persistence
+  if (
+    await runStep('Step 8: Configure loom as OmniPlus 800 persists cleanly', async () => {
+      const cfg = await fetch(`${BASE_URL}/api/operator/configure-loom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          machineId: expectedAutoId,
+          family: 'OmniPlus 800',
+          setRpm: 680,
+          weftDensity: 38.2,
+          loomNumber: 26,
+        }),
+      });
+      if (cfg.status !== 200) throw new Error(`Expected 200, got ${cfg.status}`);
+
+      const snap = await (await fetch(`${BASE_URL}/api/live/state`)).json();
+      const loom = snap.looms.find((l) => l.machine_id === expectedAutoId);
+      if (!loom || loom.family !== 'OmniPlus 800' || loom.set_rpm !== 680) {
+        throw new Error(`Configuration did not persist: ${JSON.stringify(loom)}`);
+      }
+    })
+  ) passed++;
+
+  // Step 9: Shift report CSV export returns 200 with sanitized CSV
+  if (
+    await runStep('Step 9: GET /api/reports/shift?format=csv returns 200 with sanitized cells', async () => {
+      const res = await fetch(`${BASE_URL}/api/reports/shift?format=csv`);
+      if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+      const ctype = res.headers.get('content-type') || '';
+      if (!ctype.includes('text/csv')) throw new Error(`Expected text/csv, got ${ctype}`);
+      const text = await res.text();
+      if (!text.includes('OmniPlus 800') || !text.includes(expectedAutoId)) {
+        throw new Error(`CSV missing loom data: ${text}`);
+      }
+    })
+  ) passed++;
+
+  // Step 10: Cleanup restores 0 looms
+  if (
+    await runStep('Step 10: Admin cleanup restores 0 connected looms', async () => {
+      const del = await fetch(`${BASE_URL}/api/ingest/v1/batch?all=true`, {
+        method: 'DELETE',
+        headers: { 'x-admin-key': ADMIN_KEY },
+      });
+      if (del.status !== 200) throw new Error(`Expected 200 on cleanup, got ${del.status}`);
+
+      const snap = await (await fetch(`${BASE_URL}/api/live/state`)).json();
+      if (snap.totalLooms !== 0) throw new Error(`Expected 0 looms after cleanup, got ${snap.totalLooms}`);
+    })
+  ) passed++;
 
   console.log('\n==============================================================================');
   console.log(`  VERIFICATION RESULTS: ${passed}/${total} STEPS PASSED`);
   if (passed === total) {
-    console.log('  STATUS: \x1b[32m100% READY FOR FACTORY FLOOR PILOT & CEO DEMO\x1b[0m');
+    console.log('  STATUS: ALL 10 PILOT CHECKS PASSED');
     console.log('==============================================================================\n');
     process.exit(0);
   } else {
-    console.log('  STATUS: \x1b[31mSOME CHECKS FAILED - INSPECT LOGS ABOVE\x1b[0m');
+    console.log('  STATUS: SOME CHECKS FAILED');
     console.log('==============================================================================\n');
     process.exit(1);
   }
